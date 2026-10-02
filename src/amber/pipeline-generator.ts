@@ -1,7 +1,14 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import type { PipelineDefinition } from './amber-types.js';
-import { META_PIPELINE, toPipelineDefinition } from './meta-pipeline.js';
+import { stringify as stringifyYaml } from 'yaml';
+import type { Material, PipelineDefinition } from './amber-types.js';
+import {
+    buildMetaPipeline,
+    resolveWorkPaths,
+    toPipelineDefinition,
+    toPosixPath,
+} from './meta-pipeline.js';
+import { AMBER_TASKS_DIR, generateTaskId } from './task-workspace.js';
 
 // ---------------------------------------------------------------------------
 // 公共接口
@@ -11,10 +18,19 @@ import { META_PIPELINE, toPipelineDefinition } from './meta-pipeline.js';
 export interface GeneratePipelineOptions {
     /** 用户需求文本（一句话或说明全文） */
     requirement: string;
-    /** 输出目录，默认 .amber/init */
+    /** 明确的任务编号（D2）。缺省时由 requirement 派生，用于每任务独立目录 `.amber/tasks/<taskId>` */
+    taskId?: string;
+    /** 输出目录（相对 repoPath）。缺省时落到每任务目录 `AMBER_TASKS_DIR/<taskId>` */
     outputDir?: string;
+    /** 仓库根目录，作为 outputDir 与契约路径的基准。默认 process.cwd() */
+    repoPath?: string;
     /** 生成后是否立即执行 amber run */
     run?: boolean;
+    /**
+     * 用户声明的物料（§6.3）。非空时挂到 Meta-Pipeline 的 analyze/generate
+     * 两个 Phase 的 `input.materials[]`，使两阶段结合物料制定推进方案。
+     */
+    materials?: Material[];
 }
 
 /** generatePipeline() 的返回值 */
@@ -34,34 +50,22 @@ export interface GeneratePipelineResult {
 // ---------------------------------------------------------------------------
 
 /**
- * 将 PipelineDefinition 序列化为简易 YAML 字符串。
- * 仅处理 PipelineDefinition 已知字段，不引入第三方 YAML 库。
+ * 将 PipelineDefinition 序列化为 YAML 字符串。
+ *
+ * A-1：改用成熟 `yaml` 包的 `stringify`，替代原先的手写拼接。
+ *
+ * 手写版只做 `"${...}"` 插值，遇到多行 `goal`（meta-pipeline 的 prompt 含
+ * 换行 / 冒号 / 代码块 / 引号）会产出**非法 YAML**，也丢失了 `name` 里带
+ * 特殊字符时的转义；`stringify` 会按标量内容自动选择引号或块标量，
+ * 保证 `yaml.parse(toYaml(def))` 与原对象深层等值（无损 round-trip）。
+ *
+ * - `lineWidth: 0`：关闭自动折行，长字符串不被折断（契约逐字保真）；
+ * - `aliasDuplicateObjects: false`：禁止生成锚点/别名，对外契约保持自包含。
+ *
+ * 导出供 A-1 round-trip 单测直接使用（非 barrel 承诺面）。
  */
-function toYaml(def: PipelineDefinition): string {
-    const lines: string[] = [];
-    lines.push(`version: "${def.version}"`);
-    lines.push(`name: ${def.name}`);
-    lines.push('phases:');
-    if (def.phases && def.phases.length > 0) {
-        for (const ph of def.phases) {
-            lines.push(`  - id: ${ph.id}`);
-            lines.push(`    name: "${ph.name}"`);
-            lines.push(`    goal: "${ph.goal}"`);
-            if (ph.skills && ph.skills.length > 0) {
-                lines.push('    skills:');
-                for (const sk of ph.skills) {
-                    lines.push(`      - ${sk}`);
-                }
-            }
-            if (ph.dependsOn && ph.dependsOn.length > 0) {
-                lines.push('    dependsOn:');
-                for (const dep of ph.dependsOn) {
-                    lines.push(`      - ${dep}`);
-                }
-            }
-        }
-    }
-    return lines.join('\n') + '\n';
+export function toYaml(def: PipelineDefinition): string {
+    return stringifyYaml(def, { lineWidth: 0, aliasDuplicateObjects: false });
 }
 
 // ---------------------------------------------------------------------------
@@ -79,22 +83,38 @@ function toYaml(def: PipelineDefinition): string {
 export async function generatePipeline(
     options: GeneratePipelineOptions,
 ): Promise<GeneratePipelineResult> {
-    const outputDir = path.resolve(options.outputDir ?? '.amber/init');
+    const repoRoot = path.resolve(options.repoPath ?? process.cwd());
+
+    // D1/D2/D4：缺省输出目录落到每任务独立目录 `.amber/tasks/<taskId>`，
+    // 避免第二次任务覆写第一次的过程文件；显式 outputDir 时以其为准。
+    const taskId = options.taskId ?? generateTaskId(options.requirement);
+    const outputDir = path.resolve(
+        repoRoot,
+        options.outputDir ?? toPosixPath(path.join(AMBER_TASKS_DIR, taskId)),
+    );
+
+    // 实际工作根（相对仓库根），用于把 meta-pipeline 的 input/output 契约
+    // 从基础基准 AMBER_WORK_DIR 平移到真实 outputDir，避免两套路径基准。
+    const workDirRel = toPosixPath(path.relative(repoRoot, outputDir)) || '.';
+    // 生成期的文件落点与契约路径同源推导，防止两边命名漂移。
+    const contract = resolveWorkPaths(workDirRel);
 
     // 确保输出目录存在
     fs.mkdirSync(outputDir, { recursive: true });
 
     // 写入需求文件
-    const requirementPath = path.join(outputDir, 'requirement.md');
+    const requirementPath = path.resolve(repoRoot, contract.requirement);
     fs.writeFileSync(requirementPath, options.requirement, 'utf-8');
 
     // 保存 meta-pipeline 定义（转换为 PipelineDefinition，序列化为 YAML）
-    const pipelineDef = toPipelineDefinition(META_PIPELINE);
-    const metaPipelinePath = path.join(outputDir, 'meta-pipeline.yaml');
+    const pipelineDef = toPipelineDefinition(buildMetaPipeline(options.materials), {
+        workDir: workDirRel,
+    });
+    const metaPipelinePath = path.resolve(repoRoot, contract.metaPipeline);
     fs.writeFileSync(metaPipelinePath, toYaml(pipelineDef), 'utf-8');
 
     // 生成骨架 pipeline.yaml —— meta-pipeline 成功时会覆盖它，失败时作为兜底
-    const pipelinePath = path.join(outputDir, 'pipeline.yaml');
+    const pipelinePath = path.resolve(repoRoot, contract.pipeline);
     const skeletonPipelineDef: PipelineDefinition = {
         name: 'Skeleton Pipeline',
         version: '1.0',
@@ -111,7 +131,7 @@ export async function generatePipeline(
     };
     fs.writeFileSync(pipelinePath, toYaml(skeletonPipelineDef), 'utf-8');
 
-    const analysisPath = path.join(outputDir, 'analysis.json');
+    const analysisPath = path.resolve(repoRoot, contract.analysis);
 
     // run 标志由调用方（CLI）处理，此处仅做记录
     return {

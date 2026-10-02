@@ -644,7 +644,7 @@ describe('AgentTaskRunner step limit', () => {
     registry.register(profile, new StepBudgetHandoffProviderAdapter(99));
 
     const { service, getInvocationCount } = createToolService();
-    const runner = new AgentTaskRunner(registry, createInMemoryRepository(), service, { maxSteps: 8 });
+    const runner = new AgentTaskRunner(registry, createInMemoryRepository(), service, undefined, { maxSteps: 8 });
 
     const result = await runner.run({
       goal: 'Inspect repository state with repeated reads',
@@ -724,7 +724,7 @@ describe('AgentTaskRunner step limit', () => {
 
     const { service, getInvocationCount } = createSingleToolService('edit');
     const approvalRequests: Array<{ toolName: string; title: string; summary: string; detail: string }> = [];
-    const runner = new AgentTaskRunner(registry, createInMemoryRepository(), service, {
+    const runner = new AgentTaskRunner(registry, createInMemoryRepository(), service, undefined, {
       requestToolApproval: async (request) => {
         approvalRequests.push({
           toolName: request.toolName,
@@ -790,7 +790,7 @@ describe('AgentTaskRunner step limit', () => {
 
     const { service, getInvocationCount } = createSingleToolService('grep');
     let approvalRequestCount = 0;
-    const runner = new AgentTaskRunner(registry, createInMemoryRepository(), service, {
+    const runner = new AgentTaskRunner(registry, createInMemoryRepository(), service, undefined, {
       requestToolApproval: async () => {
         approvalRequestCount += 1;
         return 'allow-once';
@@ -840,7 +840,7 @@ describe('AgentTaskRunner step limit', () => {
 
     const { service } = createSingleToolService('grep');
     const progressMessages: string[] = [];
-    const runner = new AgentTaskRunner(registry, createInMemoryRepository(), service, {
+    const runner = new AgentTaskRunner(registry, createInMemoryRepository(), service, undefined, {
       reportProgress: (message) => {
         progressMessages.push(message);
       },
@@ -874,7 +874,7 @@ describe('AgentTaskRunner step limit', () => {
 
     const { service, getInvocationCount } = createToolService();
     const progressMessages: string[] = [];
-    const runner = new AgentTaskRunner(registry, createInMemoryRepository(), service, {
+    const runner = new AgentTaskRunner(registry, createInMemoryRepository(), service, undefined, {
       reportProgress: (message) => {
         progressMessages.push(message);
       },
@@ -911,7 +911,7 @@ describe('AgentTaskRunner step limit', () => {
 
     const { service, getInvocationCount } = createToolService();
     const progressMessages: string[] = [];
-    const runner = new AgentTaskRunner(registry, createInMemoryRepository(), service, {
+    const runner = new AgentTaskRunner(registry, createInMemoryRepository(), service, undefined, {
       reportProgress: (message) => {
         progressMessages.push(message);
       },
@@ -946,7 +946,7 @@ describe('AgentTaskRunner step limit', () => {
     registry.register(profile, new StreamingFinalProviderAdapter());
 
     const streamedChunks: string[] = [];
-    const runner = new AgentTaskRunner(registry, createInMemoryRepository(), undefined, {
+    const runner = new AgentTaskRunner(registry, createInMemoryRepository(), undefined, undefined, {
       reportAssistantDelta: (text) => {
         streamedChunks.push(text);
       },
@@ -1121,7 +1121,7 @@ describe('AgentTaskRunner step limit', () => {
           detail: 'Edit notes.txt',
         };
       },
-    } as unknown as ToolService, {
+    } as unknown as ToolService, undefined, {
       requestToolApproval: async () => 'allow-once',
     });
 
@@ -1168,7 +1168,7 @@ describe('AgentTaskRunner step limit', () => {
 
     const { service, getInvocationCount } = createSingleToolService('exec');
     let approvalRequestCount = 0;
-    const runner = new AgentTaskRunner(registry, createInMemoryRepository(), service, {
+    const runner = new AgentTaskRunner(registry, createInMemoryRepository(), service, undefined, {
       requestToolApproval: async () => {
         approvalRequestCount += 1;
         return 'deny';
@@ -1202,7 +1202,7 @@ describe('AgentTaskRunner step limit', () => {
 
     const { service, getInvocationCount } = createSingleToolService('exec');
     let approvalRequestCount = 0;
-    const runner = new AgentTaskRunner(registry, createInMemoryRepository(), service, {
+    const runner = new AgentTaskRunner(registry, createInMemoryRepository(), service, undefined, {
       requestToolApproval: async () => {
         approvalRequestCount += 1;
         return 'allow-once';
@@ -1234,7 +1234,7 @@ describe('AgentTaskRunner step limit', () => {
 
     const { service, getInvocationCount } = createSingleToolService('edit');
     let approvalRequestCount = 0;
-    const runner = new AgentTaskRunner(registry, createInMemoryRepository(), service, {
+    const runner = new AgentTaskRunner(registry, createInMemoryRepository(), service, undefined, {
       requestToolApproval: async () => {
         approvalRequestCount += 1;
         return 'allow-all';

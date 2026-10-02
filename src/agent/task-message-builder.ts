@@ -190,7 +190,7 @@ function buildAttachmentImageParts(taskContext: TaskContext): ProviderImagePart[
   }
 
   // Phase3：<workspace>/materials 增量扫描出的图片（仅 vision 模型会非空）。
-  for (const material of taskContext.materialImages) {
+  for (const material of taskContext.materialImages ?? []) {
     try {
       const buffer = readFileSync(material.absolutePath);
       parts.push({

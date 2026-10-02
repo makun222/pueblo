@@ -180,9 +180,18 @@ export function setupIpcHandlers(
   const channelRuntime = createRuntimeCoordinator({
     config,
     submitInput: async (input, signal) => {
-      const response = await manager.submitInput(currentDefaultTabId, input);
-      void signal;
-      return response.result;
+      // Route to the tab that owns `input.sessionId` when it is known; otherwise
+      // fall back to the tab bound to this channel window. This keeps channel
+      // input aligned with the session it targets across multiple tabs.
+      const targetTabId = manager.resolveTabIdForSession(input.sessionId) ?? currentDefaultTabId;
+      try {
+        const response = await manager.submitInput(targetTabId, input);
+        void signal;
+        return response.result;
+      } finally {
+        // This turn has ended — drain anything queued while the runtime was busy.
+        void channelService?.flushPendingInputs();
+      }
     },
   });
   const channelRegistry = createChannelRegistry();
@@ -205,6 +214,7 @@ export function setupIpcHandlers(
     // owns the channel window, which is the same tab the runtime submits to.
     control: createDesktopChannelControl({
       getChannelTabId: () => currentDefaultTabId,
+      stopActiveTurn: () => manager.cancelActiveSubmit(currentDefaultTabId),
       getTabState: (tabId) => manager.getTabState(tabId),
       getRuntimeStatus: (tabId) => manager.getRuntimeStatus(tabId),
       listAgentProfiles: () => manager.listAgentProfiles(),
@@ -430,7 +440,13 @@ export function setupIpcHandlers(
       };
     }
 
-    return manager.submitInput(request.tabId, request.envelope);
+    // A UI/CLI-originated turn completed — let the channel service drain any
+    // inbound messages it deferred while this turn held the runtime busy.
+    try {
+      return await manager.submitInput(request.tabId, request.envelope);
+    } finally {
+      void channelService?.flushPendingInputs();
+    }
   });
 
   ipcMain.handle('cancel-active-submit', async (_event, tabId?: string | null) => {

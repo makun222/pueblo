@@ -1,8 +1,9 @@
 import {
+  createAvailableToolNameSet,
   createLegacyStepContext,
-  normalizeProviderToolName,
   parseProviderEditCompatibleToolArgs,
   parseProviderToolArgs,
+  resolveProviderToolName,
   type ProviderAdapter,
   type ProviderMessage,
   type ProviderRunRequest,
@@ -115,6 +116,9 @@ export class GitHubCopilotAdapter implements ProviderAdapter {
       );
     }
 
+    // 解析合法性的单一事实来源：本 step 实际广告给模型的工具名集合。
+    const availableToolNames = createAvailableToolNameSet(context.availableTools);
+
     const tokenType = this.options.tokenType ?? 'copilot-access-token';
 
     if (tokenType === 'github-pat') {
@@ -132,7 +136,7 @@ export class GitHubCopilotAdapter implements ProviderAdapter {
     }
 
     if (context.onTextDelta) {
-      return this.readStreamingStepResult(response, context);
+      return this.readStreamingStepResult(response, context, availableToolNames);
     }
 
     if (!response.ok) {
@@ -158,7 +162,7 @@ export class GitHubCopilotAdapter implements ProviderAdapter {
     });
 
     try {
-      return extractGitHubCopilotStepResult(payload);
+      return extractGitHubCopilotStepResult(payload, availableToolNames);
     } catch (error) {
       this.responseLogger.log({
         providerId: 'github-copilot',
@@ -176,6 +180,7 @@ export class GitHubCopilotAdapter implements ProviderAdapter {
   private async readStreamingStepResult(
     response: Response,
     context: ProviderStepContext,
+    availableToolNames: ReadonlySet<string>,
   ): Promise<ProviderStepResult> {
     if (!response.ok) {
       const errorText = await response.text();
@@ -210,7 +215,10 @@ export class GitHubCopilotAdapter implements ProviderAdapter {
       throw error;
     }
 
-    return extractGitHubCopilotStepResult(buildGitHubCopilotResponsePayloadFromStream(aggregate));
+    return extractGitHubCopilotStepResult(
+      buildGitHubCopilotResponsePayloadFromStream(aggregate),
+      availableToolNames,
+    );
   }
 
   async runTask(request: ProviderRunRequest): Promise<ProviderRunResult> {
@@ -510,12 +518,15 @@ function extractGitHubCopilotOutput(payload: GitHubCopilotResponsePayload): stri
   return result.outputSummary;
 }
 
-function extractGitHubCopilotStepResult(payload: GitHubCopilotResponsePayload): ProviderStepResult {
+function extractGitHubCopilotStepResult(
+  payload: GitHubCopilotResponsePayload,
+  availableToolNames?: ReadonlySet<string>,
+): ProviderStepResult {
   const message = payload.choices?.[0]?.message;
   const toolCalls = message?.tool_calls ?? [];
 
   if (toolCalls.length > 0) {
-    return parseGitHubCopilotToolCalls(toolCalls);
+    return parseGitHubCopilotToolCalls(toolCalls, availableToolNames);
   }
 
   const content = message?.content;
@@ -544,9 +555,12 @@ function extractGitHubCopilotStepResult(payload: GitHubCopilotResponsePayload): 
   throw new ProviderError('GitHub Copilot response payload did not include message content');
 }
 
-function parseGitHubCopilotToolCall(toolCall: GitHubCopilotToolCall): ProviderToolCall {
+function parseGitHubCopilotToolCall(
+  toolCall: GitHubCopilotToolCall,
+  availableToolNames?: ReadonlySet<string>,
+): ProviderToolCall {
   const rawToolName = toolCall.function?.name?.trim();
-  const toolName = normalizeProviderToolName(rawToolName);
+  const toolName = resolveProviderToolName(rawToolName, availableToolNames);
   if (!toolName) {
     throw new ProviderUnknownToolError('github-copilot', rawToolName ?? 'unknown');
   }
@@ -624,7 +638,13 @@ function parseGitHubCopilotToolCall(toolCall: GitHubCopilotToolCall): ProviderTo
         args: parseProviderToolArgsOrThrow('github-copilot', 'memo_recall', parsedArguments),
       };
     default:
-      throw new ProviderError(`Unsupported tool name: ${toolName}`);
+      // 自定义工具（子代理、MCP、以及 ToolService 广告的其它工具）走通用参数通道：
+      // 合法性已在 resolveProviderToolName 依据 availableTools 集合完成判定。
+      return {
+        toolCallId,
+        toolName,
+        args: parsedArguments as Record<string, unknown>,
+      } as unknown as ProviderToolCall;
   }
 }
 
@@ -670,8 +690,13 @@ function wrapToolArgumentValidationError(
   return error instanceof Error ? error : new Error(String(error));
 }
 
-function parseGitHubCopilotToolCalls(toolCalls: GitHubCopilotToolCall[]): ProviderStepResult {
-  const parsedToolCalls = toolCalls.map((toolCall) => parseGitHubCopilotToolCall(toolCall));
+function parseGitHubCopilotToolCalls(
+  toolCalls: GitHubCopilotToolCall[],
+  availableToolNames?: ReadonlySet<string>,
+): ProviderStepResult {
+  const parsedToolCalls = toolCalls.map((toolCall) =>
+    parseGitHubCopilotToolCall(toolCall, availableToolNames),
+  );
 
   if (parsedToolCalls.length === 1) {
     return {

@@ -1,8 +1,9 @@
 import {
+  createAvailableToolNameSet,
   createLegacyStepContext,
-  normalizeProviderToolName,
   parseProviderEditCompatibleToolArgs,
   parseProviderToolArgs,
+  resolveProviderToolName,
   type ProviderAdapter,
   type ProviderGrepToolArgs,
   type ProviderMessage,
@@ -26,6 +27,8 @@ const ESTIMATED_TOKENS_PER_CHAR = 0.25;
 
 interface DeepSeekResponsePayload {
   readonly choices?: Array<{
+    /** 仅用于诊断：'stop' | 'length' | 'tool_calls' 等，不改变任何解析语义。 */
+    readonly finish_reason?: string | null;
     readonly message?: {
       readonly content?: string | Array<{ readonly text?: string; readonly type?: string }> | null;
       readonly reasoning_content?: string | null;
@@ -37,6 +40,8 @@ interface DeepSeekResponsePayload {
 
 interface DeepSeekStreamPayload {
   readonly choices?: Array<{
+    /** 仅用于诊断：SSE 最后一帧通常携带 finish_reason。 */
+    readonly finish_reason?: string | null;
     readonly delta?: {
       readonly content?: string | Array<{ readonly text?: string; readonly type?: string }> | null;
       readonly reasoning_content?: string | null;
@@ -174,6 +179,9 @@ export class DeepSeekAdapter implements ProviderAdapter {
 
     assertModelSupportsRequestedImages(context);
 
+    // 解析合法性的单一事实来源：本 step 实际广告给模型的工具名集合。
+    const availableToolNames = createAvailableToolNameSet(context.availableTools);
+
     const requestUrl = `${this.baseUrl}/chat/completions`;
     const streamingEnabled = Boolean(context.onTextDelta);
     const requestLogContext = this.prepareRequestLogContext(context, requestUrl, streamingEnabled);
@@ -190,7 +198,7 @@ export class DeepSeekAdapter implements ProviderAdapter {
     }, requestLogContext);
 
     if (streamingEnabled) {
-      return this.readStreamingStepResult(response, requestUrl, context, requestLogContext);
+      return this.readStreamingStepResult(response, requestUrl, context, requestLogContext, availableToolNames);
     }
 
     const responseText = await response.text();
@@ -221,7 +229,7 @@ export class DeepSeekAdapter implements ProviderAdapter {
     });
 
     try {
-      return extractDeepSeekStepResult(payload, requestLogContext.requestMetrics);
+      return extractDeepSeekStepResult(payload, requestLogContext.requestMetrics, availableToolNames);
     } catch (error) {
       this.responseLogger.log({
         providerId: 'deepseek',
@@ -245,6 +253,7 @@ export class DeepSeekAdapter implements ProviderAdapter {
     requestUrl: string,
     context: ProviderStepContext,
     requestLogContext: DeepSeekRequestLogContext,
+    availableToolNames: ReadonlySet<string>,
   ): Promise<ProviderStepResult> {
     if (!response.ok) {
       const errorText = await response.text();
@@ -302,7 +311,11 @@ export class DeepSeekAdapter implements ProviderAdapter {
       throw error;
     }
 
-    return extractDeepSeekStepResult(buildDeepSeekResponsePayloadFromStream(aggregate), requestLogContext.requestMetrics);
+    return extractDeepSeekStepResult(
+      buildDeepSeekResponsePayloadFromStream(aggregate),
+      requestLogContext.requestMetrics,
+      availableToolNames,
+    );
   }
 
   async runTask(request: ProviderRunRequest): Promise<ProviderRunResult> {
@@ -933,20 +946,32 @@ function toDeepSeekMessage(message: ProviderMessage) {
 function extractDeepSeekStepResult(
   payload: DeepSeekResponsePayload,
   requestMetrics?: ProviderRequestMetrics,
+  availableToolNames?: ReadonlySet<string>,
 ): ProviderStepResult {
   const message = payload.choices?.[0]?.message;
   const toolCalls = message?.tool_calls ?? [];
   const reasoningContent = normalizeReasoningContent(message?.reasoning_content);
   const usage = normalizeDeepSeekUsage(payload.usage);
+  // 仅诊断：透传 finish_reason，供上层（camel-trace）判定是否因 'length' 截断。
+  const finishReason = payload.choices?.[0]?.finish_reason ?? undefined;
 
   if (toolCalls.length > 0) {
-    return parseDeepSeekToolCalls(toolCalls, message?.content, reasoningContent, usage, requestMetrics);
+    return parseDeepSeekToolCalls(
+      toolCalls,
+      message?.content,
+      reasoningContent,
+      usage,
+      requestMetrics,
+      availableToolNames,
+    );
   }
 
   if (typeof message?.content === 'string' && message.content.trim()) {
     return {
       type: 'final',
       outputSummary: message.content.trim(),
+      reasoningContent,
+      finishReason,
       usage,
       requestMetrics,
     };
@@ -962,6 +987,8 @@ function extractDeepSeekStepResult(
       return {
         type: 'final',
         outputSummary: text,
+        reasoningContent,
+        finishReason,
         usage,
         requestMetrics,
       };
@@ -974,6 +1001,8 @@ function extractDeepSeekStepResult(
     return {
       type: 'final',
       outputSummary: '',
+      reasoningContent,
+      finishReason,
       usage,
       requestMetrics,
     };
@@ -984,9 +1013,10 @@ function extractDeepSeekStepResult(
 
 function parseDeepSeekToolCall(
   toolCall: DeepSeekToolCall,
+  availableToolNames?: ReadonlySet<string>,
 ): ProviderToolCall {
   const rawToolName = toolCall.function?.name?.trim();
-  const toolName = normalizeProviderToolName(rawToolName);
+  const toolName = resolveProviderToolName(rawToolName, availableToolNames);
   if (!toolName) {
     throw new ProviderUnknownToolError('deepseek', rawToolName ?? 'unknown');
   }
@@ -1059,14 +1089,13 @@ function parseDeepSeekToolCall(
         args: parseProviderToolArgsOrThrow('deepseek', 'memo_recall', parsedArguments),
       };
     default:
-      if (toolName.startsWith('mcp__')) {
-        return {
-          toolCallId,
-          toolName,
-          args: parsedArguments as Record<string, unknown>,
-        } as unknown as ProviderToolCall;
-      }
-      throw new ProviderError(`Unsupported tool name: ${toolName}`);
+      // 自定义工具（子代理、MCP、以及 ToolService 广告的其它工具）走通用参数通道：
+      // 合法性已在 resolveProviderToolName 依据 availableTools 集合完成判定。
+      return {
+        toolCallId,
+        toolName,
+        args: parsedArguments as Record<string, unknown>,
+      } as unknown as ProviderToolCall;
   }
 }
 
@@ -1263,8 +1292,11 @@ function parseDeepSeekToolCalls(
   reasoningContent: string | undefined,
   usage: ProviderUsage | undefined,
   requestMetrics: ProviderRequestMetrics | undefined,
+  availableToolNames?: ReadonlySet<string>,
 ): ProviderStepResult {
-  const parsedToolCalls = toolCalls.map((toolCall) => parseDeepSeekToolCall(toolCall));
+  const parsedToolCalls = toolCalls.map((toolCall) =>
+    parseDeepSeekToolCall(toolCall, availableToolNames),
+  );
   const rationale = extractMessageText(content);
 
   if (parsedToolCalls.length === 1) {
@@ -1344,6 +1376,7 @@ function createDeepSeekStreamingAggregate(): {
   readonly reasoningParts: string[];
   readonly toolCalls: Map<number, DeepSeekToolCall>;
   usage?: DeepSeekUsagePayload;
+  finishReason?: string;
 } {
   return {
     contentParts: [],
@@ -1357,7 +1390,14 @@ function applyDeepSeekStreamingChunk(
   payload: DeepSeekStreamPayload,
   onTextDelta: ProviderStepContext['onTextDelta'],
 ): void {
-  const delta = payload.choices?.[0]?.delta;
+  const choice = payload.choices?.[0];
+
+  // 仅诊断：SSE 末帧通常只带 finish_reason、无 delta，必须在 early-return 之前捕获。
+  if (choice?.finish_reason) {
+    aggregate.finishReason = choice.finish_reason;
+  }
+
+  const delta = choice?.delta;
   if (!delta) {
     return;
   }
@@ -1397,6 +1437,8 @@ function buildDeepSeekResponsePayloadFromStream(
   return {
     choices: [
       {
+        // 仅诊断：把流式末帧的 finish_reason 回填，便于上层区分 'stop' / 'length' / 'tool_calls'。
+        finish_reason: aggregate.finishReason ?? null,
         message: {
           content: aggregate.contentParts.join(''),
           reasoning_content: aggregate.reasoningParts.join('') || undefined,

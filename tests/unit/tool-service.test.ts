@@ -16,6 +16,7 @@ import {
   providerReadToolInputSchema,
 } from '../../src/providers/provider-adapter';
 import { nodeSqliteAvailable } from '../helpers/sqlite-runtime';
+import { toolInvocationSchema } from '../../src/shared/schema';
 
 const tempDirs: string[] = [];
 
@@ -137,6 +138,55 @@ describeIfNodeSqlite('tool service', () => {
       database.close();
     }
   });
+
+  it('persists an invocation for a custom tool name (spawn_subagent)', async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pueblo-tool-service-custom-'));
+    tempDirs.push(tempDir);
+    const dbPath = path.join(tempDir, 'pueblo.db');
+    const database = createSqliteDatabase({ dbPath });
+    runMigrations(database.connection);
+
+    try {
+      const taskRepository = new AgentTaskRepository({ connection: database.connection });
+      taskRepository.create({
+        goal: 'test custom tool invocation',
+        sessionId: 'session-custom',
+        providerId: 'openai',
+        modelId: 'gpt-4.1-mini',
+        inputContextSummary: 'custom tool test',
+        status: 'completed',
+        outputSummary: 'ok',
+        toolInvocationIds: [],
+      });
+
+      const repository = new ToolInvocationRepository({ connection: database.connection });
+      const service = new ToolService({
+        repository,
+        cwd: tempDir,
+        customToolProviders: [
+          {
+            getDefinitions: () => [
+              { name: 'spawn_subagent', description: 'spawn', inputSchema: { type: 'object' }, executionPolicy: 'free' },
+            ],
+            execute: async () => ({ status: 'succeeded', output: ['spawned'], summary: 'spawned' }),
+          },
+        ],
+      });
+
+      const createdTask = taskRepository.listBySession('session-custom')[0];
+      // Regression: toolNameSchema used to reject non-mcp custom tools at persistence time.
+      const result = await service.execute({
+        taskId: createdTask!.id,
+        toolName: 'spawn_subagent',
+        args: { goal: 'do something' },
+      } as unknown as Parameters<ToolService['execute']>[0]);
+
+      expect(result.output.toolName).toBe('spawn_subagent');
+      expect(repository.listByTask(createdTask!.id).map((invocation) => invocation.toolName)).toContain('spawn_subagent');
+    } finally {
+      database.close();
+    }
+  });
 });
 
 // ============================================================
@@ -233,5 +283,78 @@ describe('ToolService with MCP tools', () => {
 
     expect(result.output.status).toBe('failed');
     expect(result.output.summary).toContain('MCP tool failed');
+  });
+
+  it('getToolPolicy honours a custom provider declared executionPolicy', () => {
+    const repository = {
+      create() {
+        throw new Error('not used');
+      },
+      listByTask() {
+        return [];
+      },
+    } as unknown as ToolInvocationRepository;
+    const service = new ToolService({
+      repository,
+      cwd: process.cwd(),
+      customToolProviders: [
+        {
+          getDefinitions: () => [
+            { name: 'spawn_subagent', description: 'spawn', inputSchema: { type: 'object' }, executionPolicy: 'free' },
+            { name: 'check_subagent', description: 'check', inputSchema: { type: 'object' }, executionPolicy: 'free' },
+            { name: 'policy_less_tool', description: 'no policy', inputSchema: { type: 'object' } },
+          ],
+          execute: async () => ({ status: 'succeeded', output: [], summary: 'ok' }),
+        },
+      ],
+    });
+
+    // Custom tools: declared policy wins; missing policy defaults to 'free'.
+    expect(service.getToolPolicy('spawn_subagent')).toBe('free');
+    expect(service.getToolPolicy('check_subagent')).toBe('free');
+    expect(service.getToolPolicy('policy_less_tool')).toBe('free');
+    // Built-in tools still resolve through the provider-adapter policy.
+    expect(service.getToolPolicy('exec')).toBe('approval-required');
+    expect(service.getToolPolicy('exec')).toBe(getToolExecutionPolicy('exec'));
+  });
+
+  it('describeApproval never returns undefined for custom/unknown tools', () => {
+    const repository = {
+      create() {
+        throw new Error('not used');
+      },
+      listByTask() {
+        return [];
+      },
+    } as unknown as ToolInvocationRepository;
+    const service = new ToolService({ repository, cwd: process.cwd() });
+    const toolCall = {
+      toolCallId: 'call-1',
+      toolName: 'spawn_subagent',
+      args: { goal: 'do something' },
+    } as unknown as Parameters<ToolService['describeApproval']>[0];
+
+    const description = service.describeApproval(toolCall);
+
+    expect(description).toBeDefined();
+    expect(description.title).toContain('spawn_subagent');
+    expect(typeof description.summary).toBe('string');
+    expect(typeof description.detail).toBe('string');
+  });
+
+  it('accepts custom and MCP tool names in the invocation schema', () => {
+    const base = {
+      id: 'invocation-1',
+      taskId: 'task-1',
+      inputSummary: 'spawn the goal',
+      resultStatus: 'succeeded' as const,
+      resultSummary: 'done',
+      createdAt: new Date().toISOString(),
+    };
+
+    // Regression: these used to throw "Invalid string: must match pattern /^mcp__/".
+    expect(() => toolInvocationSchema.parse({ ...base, toolName: 'spawn_subagent' })).not.toThrow();
+    expect(() => toolInvocationSchema.parse({ ...base, toolName: 'check_subagent' })).not.toThrow();
+    expect(() => toolInvocationSchema.parse({ ...base, toolName: 'mcp__filesystem__read_file' })).not.toThrow();
   });
 });

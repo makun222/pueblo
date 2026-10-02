@@ -4,7 +4,6 @@ import { buildCamelSystemMessages } from './camel/camel-prompt-builder';
 import { buildLegacyProviderMessages, buildProviderMessages } from './task-message-builder';
 import { commitMaterialInjection } from './material-injector';
 import {
-  getToolExecutionPolicy,
   type ProviderToolArgs,
   ProviderMessage,
   type ProviderImagePart,
@@ -29,6 +28,7 @@ import {
 } from './camel/camel-types';
 import { appLogger } from '../utils/logger';
 import { amberLog } from '../utils/perf-logger';
+import { camelTrace, traceCamelTurnRequest, traceCamelTurnResponse } from './camel/camel-trace';
 import type { ToolExecutionResult } from '../tools/glob-tool';
 import type { TaskContext } from './task-context';
 import fs from 'node:fs';
@@ -68,7 +68,24 @@ export interface AgentTaskRunnerOptions {
   readonly reportProgress?: (message: string) => void;
   readonly reportAssistantDelta?: (text: string) => void;
   readonly reportRequestMetrics?: (metrics: ProviderRequestMetrics) => void;
+  /**
+   * 自主场景（subagent / amber）在 `executeTurn` 内构造 turn-scoped runner 时使用的审批策略。
+   * 未提供时退回旧的 `allow-once` 行为，保持向后兼容。
+   */
+  readonly autonomousToolApproval?: ToolApprovalHandler;
+  /** 本 runner 产生的审批请求归因；缺省为 'turn'。 */
+  readonly origin?: ToolApprovalOrigin;
+  /**
+   * 工具审批被拒（soft-fail）时的上报钩子（D4）。
+   *
+   * 审批仍按原语义 soft-fail（不硬失败、不中断循环），但每次 `deny` 会回调此钩子，
+   * 使 subagent / amber 能把“哪个工具被拒、为何被拒”主动回报给上层，而非静默吞掉。
+   */
+  readonly onToolDenied?: (denial: ToolDenialRecord) => void;
 }
+
+/** 审批归因：区分审批请求来自主回合、后台 subagent 还是 amber 流水线（D5）。 */
+export type ToolApprovalOrigin = 'turn' | 'subagent' | 'amber';
 
 export interface ToolApprovalRequest {
   readonly taskId: string;
@@ -78,9 +95,24 @@ export interface ToolApprovalRequest {
   readonly title: string;
   readonly summary: string;
   readonly detail: string;
+  /** 审批请求来源；由 runner 的 origin 选项注入，缺省为 'turn'。 */
+  readonly origin?: ToolApprovalOrigin;
 }
 
 export type ToolApprovalDecision = 'allow-once' | 'allow-all' | 'deny';
+
+/**
+ * 一次工具审批被拒（soft-fail）的记录，随 `executeTurn` 出参向上层上报（D4）。
+ */
+export interface ToolDenialRecord {
+  readonly toolName: ProviderToolName;
+  /** 产生该 deny 的 taskId（subagent / amber 场景为 turn-scoped 内部 task）。 */
+  readonly taskId: string;
+  /** 审批归因来源；缺省为 'turn'。 */
+  readonly origin?: ToolApprovalOrigin;
+  /** 拒因（工具层返回的摘要文本）。 */
+  readonly reason: string;
+}
 
 /**
  * Determines whether a tool operation is considered non-destructive and safe for
@@ -133,7 +165,7 @@ const EMPTY_FINAL_RESPONSE_RECOVERY_PROMPT = [
   '答复应说明结论、已完成或已验证的事项，以及仍未完成的事项（如有）。',
 ].join(' ');
 
-interface AgentStepTraceEntry {
+export interface AgentStepTraceEntry {
   readonly stepNumber: number;
   readonly type: 'tool-call' | 'tool-result' | 'empty-final' | 'final';
   readonly summary: string;
@@ -230,8 +262,17 @@ export class AgentTaskRunner {
   private readonly reportRequestMetrics?: (metrics: ProviderRequestMetrics) => void;
   private readonly approvalCache = new Set<string>();
   private isAllowALL:boolean=false;//default is false, if user choose allow-all for a tool, set it to true, then all tools will be allowed without approval
+  /** 自主场景 turn-scoped runner 使用的审批策略；未设置时退回 allow-once。 */
+  private readonly autonomousToolApproval?: ToolApprovalHandler;
+  /** 本 runner 产生的审批请求归因。 */
+  private readonly origin: ToolApprovalOrigin;
+  /** 工具审批被拒时的上报钩子（D4）。 */
+  private readonly onToolDenied?: (denial: ToolDenialRecord) => void;
   public setAllowAll(value: boolean): void {
     this.isAllowALL = value;
+  }
+  public getAllowAll(): boolean {
+    return this.isAllowALL;
   }
 
   constructor(
@@ -247,6 +288,9 @@ export class AgentTaskRunner {
     this.reportProgress = options.reportProgress;
     this.reportAssistantDelta = options.reportAssistantDelta;
     this.reportRequestMetrics = options.reportRequestMetrics;
+    this.autonomousToolApproval = options.autonomousToolApproval;
+    this.origin = options.origin ?? 'turn';
+    this.onToolDenied = options.onToolDenied;
   }
 
   async run(input: RunAgentTaskInput): Promise<AgentTask> {
@@ -375,6 +419,42 @@ export class AgentTaskRunner {
     }
   }
 
+  /**
+   * 解析本轮工具执行的基准目录。
+   *
+   * 优先锚定运行上下文里的 `targetDirectory`（Amber 传入的 `--repo` 仓库路径），
+   * 使其与 phase goal 所述的文件位置一致；仅在缺失时才回退到 toolService 的全局默认，
+   * 避免工具在错误目录（如上一次进程的 cwd）里探索而全部匹配不到路径。
+   */
+  private resolveExecuteTurnCwd(context: CamelExecuteTurnInput['context']): string | undefined {
+    const fallback = this.toolService?.getDefaultExecutionCwd?.();
+    const anchored = context.contextSummary?.['targetDirectory'];
+    const hasAnchor = typeof anchored === 'string' && anchored.trim() !== '';
+
+    // F3：锚点必须可信才可用——绝对路径且确实是一个存在的目录。
+    // 否则（陈旧 / 相对 / 已删除的 repo）回退到全局默认，避免把写操作落到错误仓库
+    // 且让“路径全部匹配不到”表现为可诊断事件而非静默错写。
+    let source = 'default';
+    let resolved = fallback;
+    if (hasAnchor) {
+      const candidate = anchored as string;
+      if (path.isAbsolute(candidate) && fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
+        source = 'context-summary';
+        resolved = candidate;
+      } else {
+        source = 'default(anchored-rejected)';
+      }
+    }
+
+    camelTrace('executeTurn.cwd', {
+      source,
+      executionCwd: resolved,
+      anchored: hasAnchor ? (anchored as string) : undefined,
+    }, source.startsWith('default(anchored-rejected)') ? 'warn' : 'info');
+
+    return resolved;
+  }
+
   public async executeTurn(input: CamelExecuteTurnInput): Promise<CamelExecuteTurnOutput> {
     const { context, providerId, modelId, signal } = input;
 
@@ -395,6 +475,9 @@ export class AgentTaskRunner {
       status: 'running',
     });
 
+    // 诊断日志用的会话标识（与 session 记录保持一致，便于跨层关联）
+    const traceSessionId = session?.id ?? `amber-${taskId}`;
+
     // Build system messages using the camel prompt builder for rich prompts
     const systemMessages = buildCamelSystemMessages(context);
     let turnMessages: ProviderMessage[] = [
@@ -405,82 +488,147 @@ export class AgentTaskRunner {
     const adapter = this.providerRegistry.getAdapter(providerId);
     const availableTools: ProviderToolDefinition[] =
       this.toolService?.describeTools?.() ?? [];
-    const executionCwd = this.toolService?.getDefaultExecutionCwd?.();
+    const executionCwd = this.resolveExecuteTurnCwd(context);
     const supportsVision = this.modelSupportsVision(providerId, modelId);
 
-    // Step 1: Initial run
-    let result = await adapter.runStep({
+    // 诊断：记录即将交给 provider 的初始请求（system prompt + 历史 turns + 工具集）。
+    traceCamelTurnRequest({
+      sessionId: traceSessionId,
+      taskId,
+      step: 1,
+      attempt: 1,
+      providerId,
       modelId,
       messages: turnMessages,
-      availableTools,
+      tools: availableTools,
+      executionCwd,
       supportsVision,
-      signal,
     });
 
-    // Handle tool-calls with 'allow-once' strategy
-    if (result.type === 'tool-call' || result.type === 'tool-calls') {
-      const toolCalls: ProviderToolCall[] =
-        result.type === 'tool-calls'
-          ? [...result.toolCalls]
-          : [this.toProviderToolCall(result)];
+    // 有界 agentic 循环：复用主任务路径的 runAgentLoop，持续执行工具轮次直到产出最终回答
+    // （含工具循环检测、空响应恢复与步数收尾），不再出现“一轮工具调用即结束”的情况。
+    const stepTrace: AgentStepTraceEntry[] = [];
+    const modelMessageTrace: ModelMessageTraceEntry[] = [];
+    const providerUsageRef: { current?: ProviderUsage } = {};
+    const providerRequestMetricsRef: { current?: ProviderRequestMetrics } = {};
+    const streamedAssistantTextRef: { current: string } = { current: '' };
+    const loopStart = Date.now();
 
-      // Execute all tool calls once (allow-once: allow all, no further tool calls)
-      const toolResults: ProviderMessage[] = [];
-      const toolImageParts: ProviderImagePart[] = [];
-      for (const tc of toolCalls) {
-        const { output } = await this.executeToolCall(
-          /* taskId */ task.id,
-          tc,
-          executionCwd,
-          signal,
-          'allow-once',
-        );
-        toolResults.push({
-          role: 'tool',
-          content: serializeToolResultForModel(output),
-          toolCallId: tc.toolCallId,
-          toolName: tc.toolName,
-        });
-        if (output.imageParts && output.imageParts.length > 0) {
-          toolImageParts.push(...output.imageParts);
-        }
-      }
+    // 接缝4：本轮工具产物与调用 id（runAgentLoop 就地 push），用于回传 fileChanges / 变更集。
+    const toolOutputs: Awaited<ReturnType<ToolService['runForTask']>>['outputs'] = [];
+    const toolInvocationIds: string[] = [];
 
-      // Feed tool results back for final response. Images read by tools can only
-      // ride on a user message, so append one carrier message when vision is on.
-      const updatedMessages: ProviderMessage[] = [
-        ...turnMessages,
-        {
-          role: 'assistant',
-          content: '',
-          toolCalls,
-        },
-        ...toolResults,
-        ...this.buildToolImageCarrierMessages(supportsVision, toolImageParts),
-      ];
+    // 接缝2：保真捕获 loop 内的最终消息数组（含工具往返 + 最终 assistant 答复）。
+    const messagesRef: { current?: ProviderMessage[] } = {};
 
-      result = await adapter.runStep({
-        modelId,
-        messages: updatedMessages,
-        availableTools,
-        supportsVision,
-        signal,
-      });
+    // 接缝5（D4）：本轮被审批拒绝的工具调用，随出参回报给上层（CamelAgent → subagent 上报）。
+    const deniedTools: ToolDenialRecord[] = [];
 
-      turnMessages = updatedMessages;
+    // 接缝1：amber/CamelAgent 回合以「每回合固定 allow-once」审批执行工具调用。
+    // 不复用共享单例（桌面/CLI 主流程），避免把 allow-once 语义泄漏给并发的其它 turn；
+    // 只注册单请求 handler（不注册 batch），确保审批走 allow-once 而不会被 `?? 'deny'` 全拒。
+    const scopedRunner = new AgentTaskRunner(
+      this.providerRegistry,
+      this.repository,
+      this.toolService,
+      this.sessionRepository,
+      {
+        maxSteps: this.maxSteps,
+        // 接缝1：优先使用调用方注入的自主策略（subagent/amber）；未注入时退回 allow-once 保持旧行为。
+        requestToolApproval: this.autonomousToolApproval ?? (async () => 'allow-once'),
+        origin: this.origin,
+        // D4：本轮所有 deny 汇总到本地数组，回传为 ExecuteTurnOutput.deniedTools。
+        onToolDenied: (denial) => deniedTools.push(denial),
+        reportProgress: this.reportProgress,
+        reportAssistantDelta: this.reportAssistantDelta,
+        reportRequestMetrics: this.reportRequestMetrics,
+      },
+    );
+
+    const loopResult: ProviderRunResult = await scopedRunner.runAgentLoop({
+      adapter,
+      modelId,
+      supportsVision,
+      taskId,
+      executionCwd,
+      availableTools,
+      executionMessages: turnMessages,
+      toolOutputs,
+      toolInvocationIds,
+      stepTrace,
+      modelMessageTrace,
+      providerUsageRef,
+      providerRequestMetricsRef,
+      streamedAssistantTextRef,
+      signal,
+      // 接缝2：接收 loop 保真回传的完整消息序列（工具往返 + 终答）。
+      messagesRef,
+    });
+
+    // 空最终回答绝不能被上层当作“成功完成”，否则会把空内容写成 artifact；
+    // 这里显式抛错，让 CamelAgent 的重试/失败路径接管，而不是静默吞掉。
+    const suggestion = loopResult.outputSummary?.trim() ?? '';
+    if (suggestion === '') {
+      throw new Error(
+        'Camel executeTurn produced an empty final response after the agent loop (no deliverable text).',
+      );
     }
 
-    const suggestion =
-      result.type === 'final' ? (result.outputSummary ?? '') : '';
+    traceCamelTurnResponse({
+      sessionId: traceSessionId,
+      taskId,
+      step: 1,
+      attempt: 1,
+      providerId,
+      modelId,
+      elapsedMs: Date.now() - loopStart,
+      result: { type: 'final', outputSummary: suggestion },
+    });
 
-    return {
+    // 诊断：executeTurn 交给 CamelAgent 的最终 suggestion（此处已保证非空）。
+    camelTrace('executeTurn.result', {
+      sessionId: traceSessionId,
+      taskId,
+      providerId,
+      modelId,
+      resultType: 'final',
+      suggestionChars: suggestion.length,
+      suggestionPreview: suggestion,
+      emptySuggestion: false,
+    }, 'info');
+
+    // 接缝2：优先使用 loop 保真回传的消息数组；loop 未回传时（理论上仅在极早返回）降级为初始消息。
+    const finalTurnMessages: ProviderMessage[] = messagesRef.current ?? turnMessages;
+
+    const output: CamelExecuteTurnOutput = {
       suggestion,
       context: {
         ...context,
-        turns: [...context.turns, { messages: turnMessages, suggestion }],
+        turns: [...context.turns, { messages: finalTurnMessages, suggestion }],
       },
-      turn: { messages: turnMessages, suggestion },
+      turn: { messages: finalTurnMessages, suggestion },
+      // 一次性执行契约：本次调用已产出最终 artifact，显式声明完成，
+      // 不再依赖“空 suggestion = 完成”的经典多回合约定。
+      final: true,
+      // 接缝4：把本轮累积的文件变更 / 用量 / 步骤轨迹回传给上层（CamelAgent 记录到诊断）。
+      fileChanges: aggregateFileChanges(toolOutputs),
+      // 接缝5（D4）：仅在发生 deny 时携带，避免无谓地扩大出参体积。
+      ...(deniedTools.length > 0 ? { deniedTools } : {}),
+      usage: loopResult.usage ?? providerUsageRef.current,
+      stepTrace: [...stepTrace],
+      // F4：透传 finish_reason，并在此处对 length 截断显式告警（Amber/subagent 都经此路径）。
+      ...(loopResult.finishReason ? { finishReason: loopResult.finishReason } : {}),
     };
+    if (loopResult.finishReason === 'length') {
+      camelTrace('executeTurn.truncated', {
+        taskId,
+        providerId,
+        modelId,
+        suggestionChars: suggestion.length,
+        finishReason: loopResult.finishReason,
+      }, 'warn');
+    }
+    return output;
   }
 
   /** 解析 provider 注册模型中该模型是否支持图片输入（缺省不支持）。 */
@@ -544,8 +692,18 @@ export class AgentTaskRunner {
     readonly providerRequestMetricsRef: { current?: ProviderRequestMetrics };
     readonly streamedAssistantTextRef: { current: string };
     readonly signal?: AbortSignal;
+    /**
+     * 接缝2（additive，可选）：传入时把 loop 的 working 消息副本别名暴露给调用方，
+     * 使 loop 内所有 `messages.push`（工具往返 / 图片载体 / 重试提示）对外可见，
+     * 供 `executeTurn` 保真回传 `context.turns`。不传时行为与原先逐字一致（主流程零影响）。
+     */
+    readonly messagesRef?: { current?: ProviderMessage[] };
   }): Promise<ProviderRunResult> {
     const messages = [...args.executionMessages];
+    // 接缝2：别名同一数组，后续所有就地 push 自动反映到 ref（无需逐 return 登记）。
+    if (args.messagesRef) {
+      args.messagesRef.current = messages;
+    }
     let previousToolLoopFingerprint: string | null = null;
     let repeatedToolLoopCount = 0;
     let previousIntentFingerprint: string | null = null;
@@ -645,10 +803,17 @@ export class AgentTaskRunner {
             type: 'final',
             summary: outputSummary,
           });
+          // 接缝2：仅在 additive 路径下把终答补成 assistant 消息，保证回传 history 交替合法。
+          // `messages` 为 loop 私有副本，主流程返回后不读取，故该 push 对主流程零影响。
+          if (args.messagesRef && outputSummary) {
+            messages.push({ role: 'assistant', content: outputSummary });
+          }
           return {
             outputSummary,
             usage: args.providerUsageRef.current,
             requestMetrics: args.providerRequestMetricsRef.current,
+            // F4：把终帧 finish_reason 透传到 runAgentLoop 出口，供上层识别 length 截断。
+            finishReason: result.finishReason,
           };
         }
 
@@ -677,6 +842,10 @@ export class AgentTaskRunner {
         );
         if (recoveryResult.requestMetrics) {
           this.reportRequestMetrics?.(recoveryResult.requestMetrics);
+        }
+        // 接缝2：空答复恢复路径把恢复出的中间消息（恢复提示 + 终答）补进 working 消息（仅 additive 路径）。
+        if (args.messagesRef) {
+          messages.push(...recoveryResult.messages);
         }
         return {
           outputSummary: recoveryResult.outputSummary,
@@ -806,6 +975,10 @@ export class AgentTaskRunner {
           reason: `Agent task entered a repeated ${requestedToolCalls[0]?.toolName ?? 'tool'} loop for ${repeatedToolLoopCount} consecutive steps without making progress`,
           signal: args.signal,
         });
+        // 接缝2：工具循环澄清兜底路径也把中间消息（澄清提示 + 终答）补进 working 消息（仅 additive 路径）。
+        if (args.messagesRef) {
+          messages.push(...clarificationResult.messages);
+        }
         args.providerUsageRef.current = mergeProviderUsage(args.providerUsageRef.current, clarificationResult.usage);
         return {
           outputSummary: clarificationResult.outputSummary,
@@ -829,6 +1002,10 @@ export class AgentTaskRunner {
       reason: `Agent task exceeded ${this.maxSteps} steps without producing a final response`,
       signal: args.signal,
     });
+    // 接缝2：步数收尾兜底路径也把中间消息（收尾提示 + 终答）补进 working 消息（仅 additive 路径）。
+    if (args.messagesRef) {
+      messages.push(...handoffResult.messages);
+    }
     args.providerUsageRef.current = mergeProviderUsage(args.providerUsageRef.current, handoffResult.usage);
     return {
       outputSummary: handoffResult.outputSummary,
@@ -847,13 +1024,14 @@ export class AgentTaskRunner {
     readonly stepNumber: number;
     readonly streamedAssistantTextRef: { current: string };
     readonly signal?: AbortSignal;
-  }): Promise<ProviderRunResult> {
+  }): Promise<ProviderRunResult & { readonly messages: ProviderMessage[] }> {
+    const recoveryPrompt: ProviderMessage = {
+      role: 'user',
+      content: EMPTY_FINAL_RESPONSE_RECOVERY_PROMPT,
+    };
     const recoveryMessages = [
       ...args.messages,
-      {
-        role: 'user' as const,
-        content: EMPTY_FINAL_RESPONSE_RECOVERY_PROMPT,
-      },
+      recoveryPrompt,
     ];
     const stepMessages = prepareMessagesForModel(recoveryMessages);
     args.modelMessageTrace.push({
@@ -898,6 +1076,7 @@ export class AgentTaskRunner {
       outputSummary,
       usage: result.usage,
       requestMetrics: result.requestMetrics,
+      messages: [recoveryPrompt, { role: 'assistant', content: outputSummary }],
     };
   }
 
@@ -911,14 +1090,15 @@ export class AgentTaskRunner {
     readonly stepNumber: number;
     readonly reason: string;
     readonly signal?: AbortSignal;
-  }): Promise<ProviderRunResult> {
+  }): Promise<ProviderRunResult & { readonly messages: ProviderMessage[] }> {
     this.emitProgress(`Preparing step budget handoff: ${truncateProgressMessage(args.reason)}`);
+    const handoffPrompt: ProviderMessage = {
+      role: 'user',
+      content: `${STEP_BUDGET_HANDOFF_PROMPT}\nReason: ${args.reason}`,
+    };
     const handoffMessages = [
       ...args.messages,
-      {
-        role: 'user' as const,
-        content: `${STEP_BUDGET_HANDOFF_PROMPT}\nReason: ${args.reason}`,
-      },
+      handoffPrompt,
     ];
 
     const stepMessages = prepareMessagesForModel(handoffMessages);
@@ -947,6 +1127,7 @@ export class AgentTaskRunner {
           outputSummary: result.outputSummary,
           usage: result.usage,
           requestMetrics: result.requestMetrics,
+          messages: [handoffPrompt, { role: 'assistant', content: result.outputSummary }],
         };
       }
     } catch {
@@ -960,7 +1141,10 @@ export class AgentTaskRunner {
       type: 'final',
       summary: fallbackOutputSummary,
     });
-    return { outputSummary: fallbackOutputSummary };
+    return {
+      outputSummary: fallbackOutputSummary,
+      messages: [handoffPrompt, { role: 'assistant', content: fallbackOutputSummary }],
+    };
   }
 
   private async createClarificationFallbackResult(args: {
@@ -973,14 +1157,15 @@ export class AgentTaskRunner {
     readonly stepNumber: number;
     readonly reason: string;
     readonly signal?: AbortSignal;
-  }): Promise<ProviderRunResult> {
+  }): Promise<ProviderRunResult & { readonly messages: ProviderMessage[] }> {
     this.emitProgress(`Preparing clarification fallback: ${truncateProgressMessage(args.reason)}`);
+    const clarificationPrompt: ProviderMessage = {
+      role: 'user',
+      content: `${CLARIFICATION_FALLBACK_PROMPT}\nReason: ${args.reason}`,
+    };
     const clarificationMessages = [
       ...args.messages,
-      {
-        role: 'user' as const,
-        content: `${CLARIFICATION_FALLBACK_PROMPT}\nReason: ${args.reason}`,
-      },
+      clarificationPrompt,
     ];
 
     const stepMessages = prepareMessagesForModel(clarificationMessages);//
@@ -1009,6 +1194,7 @@ export class AgentTaskRunner {
           outputSummary: result.outputSummary,
           usage: result.usage,
           requestMetrics: result.requestMetrics,
+          messages: [clarificationPrompt, { role: 'assistant', content: result.outputSummary }],
         };
       }
     } catch {
@@ -1022,7 +1208,10 @@ export class AgentTaskRunner {
       type: 'final',
       summary: fallbackOutputSummary,
     });
-    return { outputSummary: fallbackOutputSummary };
+    return {
+      outputSummary: fallbackOutputSummary,
+      messages: [clarificationPrompt, { role: 'assistant', content: fallbackOutputSummary }],
+    };
   }
 
   private emitProgress(message: string): void {
@@ -1117,13 +1306,14 @@ export class AgentTaskRunner {
       throw new Error('Tool service is required to resolve tool approvals');
     }
 
+    const toolService = this.toolService;
     const pendingRequests = toolCalls
       .map((toolCall) => ({
         toolCall,
         approvalCacheKey: createApprovalCacheKey(toolCall),
       }))
       .filter(({ toolCall, approvalCacheKey }) => (
-        getToolExecutionPolicy(toolCall.toolName) === 'approval-required'
+        toolService.getToolPolicy(toolCall.toolName) === 'approval-required'
         && requiresInteractiveApproval(toolCall)
         && (!approvalCacheKey || !this.approvalCache.has(approvalCacheKey))
       ))
@@ -1226,7 +1416,23 @@ export class AgentTaskRunner {
       title: approvalDescription.title,
       summary: approvalDescription.summary,
       detail: approvalDescription.detail,
+      origin: this.origin,
     };
+  }
+
+  /** D4：向上层回报一次工具审批拒绝（soft-fail，不改变执行结果）。 */
+  private reportToolDenied(taskId: string, toolCall: ProviderToolCall, reason: string): void {
+    if (!this.onToolDenied) return;
+    try {
+      this.onToolDenied({
+        toolName: toolCall.toolName,
+        taskId,
+        origin: this.origin,
+        reason,
+      });
+    } catch {
+      // 上报是尽力而为：宿主回调异常绝不影响工具执行路径。
+    }
   }
 
   private async executeToolCallWithApproval(args: {
@@ -1257,6 +1463,8 @@ export class AgentTaskRunner {
             `decision: ${args.approvalDecision}`,
           ],
         };
+        // D4：deny 仍按 soft-fail 返回，但向宿主上报本次拒绝（subagent/amber 主动回报父层）。
+        this.reportToolDenied(args.taskId, args.result, output.summary);
         const invocation = this.toolService.recordInvocation({
           toolName: args.result.toolName,
           taskId: args.taskId,
@@ -1273,7 +1481,7 @@ export class AgentTaskRunner {
       }
     } else {
       // Case 2: No pre-resolved decision - determine if approval is needed now
-      if (getToolExecutionPolicy(args.result.toolName) === 'approval-required' && requiresInteractiveApproval(args.result)) {
+      if (this.toolService.getToolPolicy(args.result.toolName) === 'approval-required' && requiresInteractiveApproval(args.result)) {
         // Tool requires approval - check cache first
         if (approvalCacheKey && this.approvalCache.has(approvalCacheKey)) {
           // Cached approval from previous allow-all - proceed to execute
@@ -1302,6 +1510,8 @@ export class AgentTaskRunner {
               resultStatus: output.status,
               resultSummary: output.summary,
             });
+            // D4：同上，case 2 的 deny 也主动上报。
+            this.reportToolDenied(args.taskId, args.result, output.summary);
             return { invocation, output };
           }
 

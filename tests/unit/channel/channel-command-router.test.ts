@@ -283,4 +283,42 @@ describe('approval commands', () => {
     expect(outcome.reply).toContain('审批失败');
     expect(outcome.reply).toContain('bridge offline');
   });
+
+  it('/stop aborts the running turn via the host control', async () => {
+    const stop = vi.fn(async () => ({ ok: true, message: '已请求停止当前任务。' }));
+    const control = makeControl({ stop });
+    const outcome = await runChannelCommand({ command: 'stop', args: [], rawArgs: '' }, control, NO_BINDING);
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(outcome.handled).toBe(true);
+    expect(outcome.reply).toContain('停止当前任务');
+  });
+
+  it('/stop reports the empty state when the host has nothing to abort', async () => {
+    const stop = vi.fn(async () => ({ ok: false, message: '当前没有正在执行的任务。' }));
+    const control = makeControl({ stop });
+    const outcome = await runChannelCommand({ command: 'stop', args: [], rawArgs: '' }, control, NO_BINDING);
+    expect(outcome.handled).toBe(true);
+    expect(outcome.reply).toContain('当前没有正在执行的任务');
+  });
+
+  it('/stop reports when the host cannot interrupt at all', async () => {
+    const outcome = await runChannelCommand(
+      { command: 'stop', args: [], rawArgs: '' },
+      makeControl({ stop: undefined }),
+      NO_BINDING,
+    );
+    expect(outcome.handled).toBe(true);
+    expect(outcome.reply).toContain('不支持中断');
+  });
+
+  it('/stop surfaces a host failure instead of throwing', async () => {
+    const stop = vi.fn(async () => {
+      throw new Error('no active turn');
+    });
+    const control = makeControl({ stop });
+    const outcome = await runChannelCommand({ command: 'stop', args: [], rawArgs: '' }, control, NO_BINDING);
+    expect(outcome.handled).toBe(true);
+    expect(outcome.reply).toContain('中断失败');
+    expect(outcome.reply).toContain('no active turn');
+  });
 });

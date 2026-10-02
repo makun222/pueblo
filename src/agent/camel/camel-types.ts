@@ -2,7 +2,9 @@
 // camel-types.ts — CamelAgent 核心类型定义
 // ============================================================================
 
-import type { ProviderMessage } from '../../providers/provider-adapter.js';
+import type { ProviderMessage, ProviderUsage } from '../../providers/provider-adapter.js';
+import type { RendererFileChange } from '../../shared/schema.js';
+import type { AgentStepTraceEntry, ToolDenialRecord } from '../task-runner.js';
 
 /** Agent 生命周期状态 */
 export type CamelStatus = 'pending' | 'running' | 'completed' | 'failed' | 'cancelled';
@@ -90,6 +92,8 @@ export interface CamelCallback {
   onTurnComplete?: (turn: number, context: CamelTurnContext) => void;
   onError?: (error: Error) => void;
   onComplete?: (report: CamelReport) => void;
+  /** 本轮某工具调用被审批拒绝时触发（D4）；用于 subagent 向上层主动回报。 */
+  onToolDenied?: (denial: ToolDenialRecord) => void;
 }
 
 /** Agent 执行报告 */
@@ -99,6 +103,8 @@ export interface CamelReport {
   error?: Error;
   totalSteps: number;
   totalTurns: number;
+  /** 整个生命周期内被审批拒绝的工具调用（D4）；无 deny 时缺失。 */
+  deniedTools?: readonly ToolDenialRecord[];
 }
 
 /** executeTurn 入参（由 Stream B 的 task-runner 实现） */
@@ -115,6 +121,29 @@ export interface ExecuteTurnOutput {
   context: CamelTurnContext;
   /** 本轮完整对话记录（消息级，供滑动窗口消费） */
   turn: { messages: ProviderMessage[]; suggestion: string };
+  /** 接缝4：本轮累计的文件变更（按绝对路径聚合，供上层记录 artifact / 变更集）。 */
+  fileChanges?: readonly RendererFileChange[];
+  /** 接缝4：本轮 provider 用量（tokens 等；缺失时为 undefined）。 */
+  usage?: ProviderUsage;
+  /** 接缝4：本轮逐步执行轨迹（诊断用；不含完整 prompt 内容）。 */
+  stepTrace?: readonly AgentStepTraceEntry[];
+  /** 本轮被审批拒绝的工具调用（D4）；缺失或空表示本轮无 deny。 */
+  deniedTools?: readonly ToolDenialRecord[];
+  /**
+   * 显式“本回合即最终答案”信号。
+   *
+   * 兼容两种 executeTurn 契约：
+   * - 经典多回合：以空串 / `[DONE]` 表示完成（不设此字段）；
+   * - 一次性执行：一次调用即产出最终 artifact，置 `true`（内容通常非空）。
+   */
+  final?: boolean;
+  /**
+   * F4：本回合终结帧的 finish_reason（透传自 provider）。
+   *
+   * `'length'` 表示模型输出被 token 上限截断；上层据此避免把截断内容当成
+   * “完整最终答案”而静默收尾。缺省 undefined 表示 provider 未提供。
+   */
+  finishReason?: string;
 }
 
 /** executeTurn 函数签名（由 Stream B 的 task-runner 实现） */

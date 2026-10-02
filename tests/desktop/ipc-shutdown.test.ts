@@ -171,6 +171,7 @@ vi.mock('../../src/channel/channel-service', () => ({
   ChannelService: vi.fn().mockImplementation(() => ({
     dispose: vi.fn(),
     start: vi.fn().mockResolvedValue(undefined),
+    flushPendingInputs: vi.fn().mockResolvedValue(undefined),
   })),
 }));
 

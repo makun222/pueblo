@@ -694,6 +694,26 @@ export class DesktopAgentTabManager {
     return this.tabs.get(resolved)?.getCachedActiveSessionId() ?? null;
   }
 
+  /**
+   * Resolve the tab that owns a given session, by matching the cached active
+   * session id of each tab. Used to route channel input to the correct tab when
+   * the envelope carries an explicit `sessionId`. Returns null when the session
+   * is unknown (caller falls back to the channel window's default tab). Never
+   * yields — reads only the tabs' synchronous cached status.
+   */
+  resolveTabIdForSession(sessionId?: string | null): string | null {
+    const normalized = sessionId?.trim();
+    if (!normalized) {
+      return null;
+    }
+    for (const [tabId, runtime] of this.tabs) {
+      if (runtime.getCachedActiveSessionId() === normalized) {
+        return tabId;
+      }
+    }
+    return null;
+  }
+
   async listAgentProfiles(): Promise<ReturnType<CliDependencies['listAgentProfiles']>> {
     await this.ready();
     return this.getRuntime(this.resolveTabId(null)).listAgentProfiles();

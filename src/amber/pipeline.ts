@@ -4,8 +4,9 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import type { PipelineDefinition, Phase } from './amber-types.js';
-import { amberLog } from '../utils/perf-logger.js';
+import { parse as parseYaml } from 'yaml';
+import type { PipelineDefinition, Phase, Material, PhaseInputSource } from './amber-types.js';
+import { MaterialSchema, PhaseInputSourceSchema } from './pipeline-schema.js';
 
 // ---------------------------------------------------------------------------
 // pipeline.yaml 结构
@@ -37,162 +38,25 @@ import { amberLog } from '../utils/perf-logger.js';
  * ```
  */
 
-// 简易 YAML 解析：逐行解析（不依赖外部库）
-const YAML_LIST_ITEM = /^\s*-\s+(.+)$/;
-const YAML_KV = /^\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*(.*)$/;
+// A-2：YAML 解析统一使用成熟 `yaml` 包；自研逐行解析器与 unwrap workaround 已移除。
 
 interface YamlNode {
     [key: string]: unknown;
 }
 
-interface ListContext {
-    key: string;
-    container: YamlNode;
-    indent: number;
-}
-
+/**
+ * 解析 pipeline.yaml 内容为 YAML 映射对象。
+ *
+ * 使用成熟 `yaml` 包，原生支持块标量（`|-` / `|` / `>`）、引号转义、多行
+ * 字符串、行内 flow（`[a, b]` / `{k: v}`）、注释等合法 YAML 构造。
+ */
 function parseSimpleYaml(content: string): YamlNode {
-    const lines = content.split(/\r?\n/);
-    const root: YamlNode = {};
-    const stack: YamlNode[] = [root];
-    /** 每个 stack 节点对应的缩进级别（用于退出嵌套上下文） */
-    const stackIndents: number[] = [0];
-    /** 列表上下文栈，支持嵌套列表的自动恢复 */
-    const listCtxStack: ListContext[] = [];
-
-    for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
-        const rawLine = lines[lineIndex];
-        const line = rawLine.trimEnd();
-        if (line.trim() === '' || line.trim().startsWith('#')) {
-            continue; // 跳过空行和注释
-        }
-
-        const indent = rawLine.length - rawLine.trimStart().length;
-        const trimmed = line.trim();
-
-        // 基于缩进回退 stack：缩进小于栈顶节点缩进 → 退出嵌套上下文
-        while (stack.length > 1 && indent < stackIndents[stack.length - 1]) {
-            stack.pop();
-            stackIndents.pop();
-        }
-
-        // 同步清理列表上下文栈：缩进已回退，丢弃更深层的列表上下文
-        while (listCtxStack.length > 0 && indent < listCtxStack[listCtxStack.length - 1].indent) {
-            listCtxStack.pop();
-        }
-
-        // 列表项检测
-        const listMatch = trimmed.match(YAML_LIST_ITEM);
-
-        // 当前行是 KV（非列表项），但仍在某个列表上下文中
-        // 若缩进 ≤ 当前列表上下文缩进 → 说明已离开该列表范围
-        if (
-            !listMatch &&
-            listCtxStack.length > 0 &&
-            indent <= listCtxStack[listCtxStack.length - 1].indent
-        ) {
-            // 弹出所有缩进 >= 当前缩进的列表上下文，并同步弹出栈上的嵌套节点
-            while (listCtxStack.length > 0 && listCtxStack[listCtxStack.length - 1].indent >= indent) {
-                const poppedCtx = listCtxStack.pop()!;
-                // 若栈顶就是该列表上下文的容器节点，弹出它
-                if (stack.length > 0 && stack[stack.length - 1] === poppedCtx.container) {
-                    stack.pop();
-                    stackIndents.pop();
-                }
-            }
-        }
-
-        // 活跃的列表上下文
-        const currentListCtx = listCtxStack.length > 0 ? listCtxStack[listCtxStack.length - 1] : null;
-
-        if (listMatch && currentListCtx) {
-            const listValue = listMatch[1].trim();
-
-            // 弹出前一个列表项的嵌套节点，回到列表容器
-            while (
-                stack.length > 0 &&
-                stack[stack.length - 1] !== currentListCtx.container
-            ) {
-                stack.pop();
-                stackIndents.pop();
-            }
-
-            // 确保列表容器上该 key 是数组（首次遇到时从 {} 转换为 []）
-            if (!Array.isArray(currentListCtx.container[currentListCtx.key])) {
-                currentListCtx.container[currentListCtx.key] = [];
-            }
-            const arr = currentListCtx.container[currentListCtx.key] as unknown[];
-
-            // 检查是否为复杂列表项（嵌套 KV，如 "id: default"）
-            const nestedKv = listValue.match(
-                /^([a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*(.*)$/,
-            );
-            if (nestedKv) {
-                const newObj: YamlNode = {};
-                newObj[nestedKv[1]] = nestedKv[2].replace(
-                    /^["']|["']$/g,
-                    '',
-                );
-                arr.push(newObj);
-                stack.push(newObj);
-                stackIndents.push(indent);
-            } else {
-                arr.push(
-                    listValue.replace(/^["']|["']$/g, ''),
-                );
-            }
-        } else {
-            // 键值对
-            const kvMatch = trimmed.match(YAML_KV);
-            if (kvMatch) {
-                const key = kvMatch[1];
-                const value = kvMatch[2].trim();
-
-                if (value === '') {
-                    // 嵌套对象 / 列表父节点
-                    const newNode: YamlNode = {};
-                    stack[stack.length - 1][key] = newNode;
-                    stack.push(newNode);
-                    stackIndents.push(indent);
-                    listCtxStack.push({ key, container: newNode, indent });
-                } else if (value === '[]') {
-                    stack[stack.length - 1][key] = [];
-                    listCtxStack.push({
-                        key,
-                        container: stack[stack.length - 1],
-                        indent,
-                    });
-                } else {
-                    // 标量值（支持多行双引号字符串）
-                    let finalVal = value;
-                    if (finalVal.startsWith('"') && !finalVal.endsWith('"')) {
-                        for (let j = lineIndex + 1; j < lines.length; j++) {
-                            finalVal += '\n' + lines[j];
-                            lineIndex = j;
-                            // 只有当当前行末尾有奇数个未转义双引号时才视为真正的闭合行
-                            const currentLine = lines[j];
-                            const trimmed = currentLine.trimEnd();
-                            if (trimmed.endsWith('"')) {
-                                let quoteCount = 0;
-                                for (let k = 0; k < trimmed.length; k++) {
-                                    if (trimmed[k] === '"' && (k === 0 || trimmed[k - 1] !== '\\')) {
-                                        quoteCount++;
-                                    }
-                                }
-                                if (quoteCount % 2 === 1) {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    stack[stack.length - 1][key] = finalVal.replace(/^["']|["']$/g, '');
-                    // 不清除列表上下文 — 嵌套在列表中的 KV 行需要保持列表上下文
-                }
-            }
-        }
+    const parsed = parseYaml(content);
+    // 顶层必须是映射对象（数组/标量/null 均不接受）。
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('pipeline.yaml: 顶层必须是 YAML 映射对象');
     }
-
-    return root;
+    return parsed as YamlNode;
 }
 
 // ---------------------------------------------------------------------------
@@ -200,53 +64,57 @@ function parseSimpleYaml(content: string): YamlNode {
 // ---------------------------------------------------------------------------
 
 /**
- * 将解析后的 YAML 节点转为 Phase 数组。
+ * 将 YAML 解出的列表字段规范化为 string[]。
+ * 非数组（缺失 / 标量 / null）一律返回空数组。
  */
+function toStringArray(raw: unknown): string[] {
+    if (!Array.isArray(raw)) return [];
+    return raw.map(s => (typeof s === 'string' ? s : String(s)));
+}
+
+/**
+ * 回读并校验 `input.materials[]`（A-3，§6.1）。
+ * 非法项（缺 id/kind/path 或 kind 越界）直接抛错并指认 phase + 下标。
+ */
+function parseMaterials(raw: unknown, phaseId: string): Material[] {
+    if (!Array.isArray(raw)) return [];
+    return raw.map((item, index) => {
+        const result = MaterialSchema.safeParse(item);
+        if (!result.success) {
+            const detail = result.error.issues
+                .map(issue => `${issue.path.join('.') || '(root)'}: ${issue.message}`)
+                .join('; ');
+            throw new Error(
+                `pipeline.yaml: phase "${phaseId}" 的 input.materials[${index}] 非法 → ${detail}`,
+            );
+        }
+        return result.data;
+    });
+}
+
+/**
+ * 回读并校验 `input.sources[]`（A-3 数据流）。
+ */
+function parseSources(raw: unknown, phaseId: string): PhaseInputSource[] {
+    if (!Array.isArray(raw)) return [];
+    return raw.map((item, index) => {
+        const result = PhaseInputSourceSchema.safeParse(item);
+        if (!result.success) {
+            const detail = result.error.issues
+                .map(issue => `${issue.path.join('.') || '(root)'}: ${issue.message}`)
+                .join('; ');
+            throw new Error(
+                `pipeline.yaml: phase "${phaseId}" 的 input.sources[${index}] 非法 → ${detail}`,
+            );
+        }
+        return result.data;
+    });
+}
+
 function parsePhases(rawPhases: unknown): Phase[] {
-    if (!rawPhases) {
-        return [];
-    }
-
-    /**
-     * 解包 YAML 解析器产生的冗余嵌套结构。
-     * 简单 YAML 解析器对空值 key 后跟列表项会产生 { key: { key: [...] } } 而非 { key: [...] }。
-     */
-    function unwrapNested(raw: unknown, key: string): unknown[] | null {
-        if (Array.isArray(raw)) return raw as unknown[];
-        if (typeof raw === 'object' && raw !== null) {
-            const obj = raw as Record<string, unknown>;
-            if (Array.isArray(obj[key])) return obj[key] as unknown[];
-        }
-        return null;
-    }
-
-    // 解包受影响的字段 skill/artifactTemplates/dependsOn
-    function unwrapStrings(raw: unknown, key: string): string[] {
-        const arr = unwrapNested(raw, key);
-        if (!arr) return [];
-        return arr.map(s => (typeof s === 'string' ? s : String(s)));
-    }
-
-    // 先对 rawPhases 自身解包: { phases: [...] } → [...]
-    const phasesArr = unwrapNested(rawPhases, 'phases');
-    if (phasesArr) {
-        rawPhases = phasesArr;
-    }
-
     if (!Array.isArray(rawPhases)) {
-        // 向后兼容：旧版 YAML 解析器可能产出 plain object（多个 phase 被合并）
-        if (typeof rawPhases === 'object' && rawPhases !== null && !Array.isArray(rawPhases)) {
-            amberLog('warn', 'parsePhases 收到 object 而非 array（可能是 YAML 解析格式兼容问题）');
-            // 将单个 object 视为单个 phase
-            const obj = rawPhases as Record<string, unknown>;
-            const id = (obj['id'] as string) ?? 'phase-1';
-            const name = (obj['name'] as string) ?? id;
-            const goal = (obj['goal'] as string) ?? '';
-            const skills = unwrapStrings(obj['skills'], 'skills');
-            const artifactTemplates = unwrapStrings(obj['artifactTemplates'], 'artifactTemplates');
-            const dependsOn = unwrapStrings(obj['dependsOn'], 'dependsOn');
-            return [{ id, name, goal, skills, artifactTemplates, dependsOn }];
-        }
+        // 契约要求 phases 为数组；`yaml` 包对合法 manifest 必然产出数组。
+        // 非数组视为非法输入直接忽略（旧版解析器的 object 兼容分支已随 A-2 移除）。
         return [];
     }
 
@@ -254,7 +122,11 @@ function parsePhases(rawPhases: unknown): Phase[] {
         const id = (raw['id'] as string) ?? `phase-${index + 1}`;
         const name = (raw['name'] as string) ?? id;
         const goal = (raw['goal'] as string) ?? '';
-        const skills = unwrapStrings(raw['skills'], 'skills');
+        // C-3：回读 phase 级三字段（生成侧 toPipelineDefinition 会写入）
+        const description = typeof raw['description'] === 'string' ? raw['description'] : undefined;
+        const agentTemplate = typeof raw['agentTemplate'] === 'string' ? raw['agentTemplate'] : undefined;
+        const skillTemplate = typeof raw['skillTemplate'] === 'string' ? raw['skillTemplate'] : undefined;
+        const skills = toStringArray(raw['skills']);
 
         // Parse model field (format: "provider/name")
         let model: { provider: string; name: string } | undefined;
@@ -265,8 +137,25 @@ function parsePhases(rawPhases: unknown): Phase[] {
             }
         }
 
-        const artifactTemplates = unwrapStrings(raw['artifactTemplates'], 'artifactTemplates');
-        const dependsOn = unwrapStrings(raw['dependsOn'], 'dependsOn');
+        const artifactTemplates = toStringArray(raw['artifactTemplates']);
+        const dependsOn = toStringArray(raw['dependsOn']);
+
+        // 回读 input.files（Gap 0 消费端：buildPhaseAgentInput 注入物料内容）。
+        const rawInput = raw['input'] as Record<string, unknown> | undefined;
+        const inputFiles = rawInput ? toStringArray(rawInput['files']) : [];
+        // C-3：内联文本输入
+        const inputText = rawInput && typeof rawInput['text'] === 'string' ? rawInput['text'] : undefined;
+        // A-3：声明式文本物料 + 上游产物引用
+        const materials = parseMaterials(rawInput?.['materials'], id);
+        const sources = parseSources(rawInput?.['sources'], id);
+        const input = inputFiles.length > 0 || materials.length > 0 || sources.length > 0 || inputText !== undefined
+            ? {
+                ...(inputText !== undefined ? { text: inputText } : {}),
+                ...(inputFiles.length > 0 ? { files: inputFiles } : {}),
+                ...(materials.length > 0 ? { materials } : {}),
+                ...(sources.length > 0 ? { sources } : {}),
+            }
+            : undefined;
 
         const rawOutput = raw['output'] as Record<string, unknown> | undefined;
         const output = rawOutput &&
@@ -275,7 +164,21 @@ function parsePhases(rawPhases: unknown): Phase[] {
             ? { type: rawOutput.type as 'file' | 'variable', path: rawOutput.path }
             : undefined;
 
-        return { id, name, goal, skills, model, artifactTemplates, dependsOn, ...(output ? { output } : {}) };
+        return {
+            id,
+            name,
+            goal,
+            skills,
+            model,
+            artifactTemplates,
+            dependsOn,
+            // C-3：phase 级三字段回读到运行时契约（存在才写入，保持既有对象形状）
+            ...(description ? { description } : {}),
+            ...(agentTemplate ? { agentTemplate } : {}),
+            ...(skillTemplate ? { skillTemplate } : {}),
+            ...(input ? { input } : {}),
+            ...(output ? { output } : {}),
+        };
     });
 }
 

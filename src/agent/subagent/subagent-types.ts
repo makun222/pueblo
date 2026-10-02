@@ -2,6 +2,8 @@
  * SubAgent type definitions
  */
 
+import type { ToolDenialRecord } from '../task-runner.js';
+
 export type SubAgentStatus = 'pending' | 'running' | 'completed' | 'failed';
 
 export interface SubAgentTask {
@@ -11,6 +13,15 @@ export interface SubAgentTask {
   error?: string;
   readonly createdAt: number;
   completedAt?: number;
+  /**
+   * D4：该 subagent 生命周期内被审批拒绝的工具调用。
+   *
+   * 与 `error` 语义不同——deny 不硬失败（tool-level soft-fail），父 agent 可据此
+   * 降级（换工具/换路径）或改派，而不是把整个 subagent 当作失败。
+   */
+  deniedTools?: ToolDenialRecord[];
+  /** D4：人类可读的拒绝摘要（供 check_subagent 直接展示）。 */
+  warning?: string;
 }
 
 export interface SpawnSubAgentArgs {
@@ -37,5 +48,9 @@ export interface SubAgentToolDeps {
   /** ExecuteTurnFn to pass to spawned CamelAgents */
   executeTurnFn: any;
   /** Callback for parent-level status updates (optional) */
-  onStatusUpdate?: (taskId: string, status: SubAgentStatus, extra?: { result?: string; error?: string }) => void;
+  onStatusUpdate?: (
+    taskId: string,
+    status: SubAgentStatus,
+    extra?: { result?: string; error?: string; deniedTools?: readonly ToolDenialRecord[] },
+  ) => void;
 }

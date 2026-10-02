@@ -4,6 +4,8 @@
 
 // ─── Channel Configuration ────────────────────────────────────────────────
 
+import type { AgentTaskStatus } from '../shared/schema';
+
 /** Supported external channel kinds */
 export type ChannelKind = 'feishu';
 
@@ -169,6 +171,12 @@ export interface ChannelSessionOption {
   updatedAt: string;
 }
 
+/** A tool call rejected by an approval decision inside a spawned subagent (D4). */
+export interface ChannelDeniedTool {
+  toolName: string;
+  reason: string;
+}
+
 export interface ChannelSessionStatus {
   sessionId: string;
   title?: string | null;
@@ -179,6 +187,22 @@ export interface ChannelSessionStatus {
   goal?: string | null;
   outputSummary?: string | null;
   updatedAt?: string | null;
+  /** D4：本会话内 subagent 被审批拒绝的工具调用（运行态汇总，非持久化）。 */
+  deniedSubagentTools?: readonly ChannelDeniedTool[] | null;
+}
+
+/**
+ * Latest AgentTask projection the host keeps per session and exposes through
+ * `/status`. Shared by the CLI/desktop hosts and the channel control so the
+ * shape is defined once (avoids drift between the two hosts).
+ */
+export interface ChannelSessionTaskSnapshot {
+  status: AgentTaskStatus;
+  goal?: string | null;
+  outputSummary?: string | null;
+  updatedAt?: string | null;
+  /** D4：本会话内 subagent 被审批拒绝的工具调用（运行态汇总，非持久化）。 */
+  deniedSubagentTools?: readonly ChannelDeniedTool[] | null;
 }
 
 // ─── Tool Approval Surface ────────────────────────────────────────────────
@@ -216,6 +240,12 @@ export interface ChannelApprovalResult {
   message: string;
 }
 
+/** Result of a channel-triggered `/stop`. */
+export interface ChannelStopResult {
+  ok: boolean;
+  message: string;
+}
+
 /**
  * Host-provided control surface. Implemented by the CLI/Desktop host so a
  * channel command actually operates the underlying (CLI) runtime.
@@ -232,6 +262,11 @@ export interface ChannelControl {
    * Channel input must NOT preempt it (dropped for now, queued later).
    */
   isRuntimeBusy?(): boolean;
+  /**
+   * Abort the in-flight turn for this channel window, when the host exposes a
+   * cancellation surface. Hosts that cannot cancel simply omit it.
+   */
+  stop?(): Promise<ChannelStopResult>;
   listAgents(): ChannelAgentOption[];
   /** Resolve a reference (number/id/profile name) to an agent instance, creating it when absent. */
   selectAgent(ref: string): Promise<ChannelAgentSelection>;

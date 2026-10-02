@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-import type { RendererFileChange } from '../shared/schema';
+import type { BuiltinToolName, RendererFileChange } from '../shared/schema';
 import type { ProviderImagePart } from '../providers/provider-adapter';
 import minimatch from 'minimatch';
 
@@ -14,7 +14,7 @@ export interface GlobToolRequest {
 }
 
 export interface ToolExecutionResult {
-  readonly toolName: 'glob' | 'grep' | 'exec' | 'shell_exec' | 'read' | 'edit' | 'write' | 'undo_edit' | 'memo_recall';
+  readonly toolName: BuiltinToolName;
   readonly status: 'succeeded' | 'failed' | 'empty';
   readonly summary: string;
   readonly output: string[];

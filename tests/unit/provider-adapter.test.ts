@@ -1,29 +1,43 @@
 import { describe, it, expect } from 'vitest';
 import {
-  normalizeProviderToolName,
+  createAvailableToolNameSet,
+  resolveProviderToolName,
   parseProviderToolArgs,
   getToolExecutionPolicy,
 } from '../../src/providers/provider-adapter';
 
 // ============================================================
-// Fix 2: normalizeProviderToolName 放行 mcp__ 前缀
+// 方案 A: resolveProviderToolName 以 availableTools 名字集合判定合法性，
+// 并保留 mcp__ 前缀约定。
 // ============================================================
-describe('normalizeProviderToolName', () => {
+describe('resolveProviderToolName', () => {
   it('should pass through mcp__ prefixed names unchanged', () => {
-    expect(normalizeProviderToolName('mcp__filesystem__list_directory')).toBe('mcp__filesystem__list_directory');
-    expect(normalizeProviderToolName('mcp__server__tool_name')).toBe('mcp__server__tool_name');
+    expect(resolveProviderToolName('mcp__filesystem__list_directory')).toBe('mcp__filesystem__list_directory');
+    expect(resolveProviderToolName('mcp__server__tool_name')).toBe('mcp__server__tool_name');
   });
 
-  it('should still normalize built-in tool names', () => {
-    expect(normalizeProviderToolName('glob')).toBe('glob');
-    expect(normalizeProviderToolName('grep')).toBe('grep');
-    expect(normalizeProviderToolName('read')).toBe('read');
-    expect(normalizeProviderToolName('write')).toBe('write');
-    expect(normalizeProviderToolName('edit')).toBe('edit');
+  it('should resolve names that were advertised for the step', () => {
+    const availableToolNames = createAvailableToolNameSet([
+      { name: 'glob' },
+      { name: 'grep' },
+      { name: 'read' },
+      { name: 'write' },
+      { name: 'edit' },
+    ]);
+
+    expect(resolveProviderToolName('glob', availableToolNames)).toBe('glob');
+    expect(resolveProviderToolName('grep', availableToolNames)).toBe('grep');
+    expect(resolveProviderToolName('read', availableToolNames)).toBe('read');
+    expect(resolveProviderToolName('write', availableToolNames)).toBe('write');
+    expect(resolveProviderToolName('edit', availableToolNames)).toBe('edit');
   });
 
-  it('should return undefined for unknown non-mcp names', () => {
-    expect(normalizeProviderToolName('unknown_tool')).toBeUndefined();
+  it('should return undefined for names that were not advertised', () => {
+    const availableToolNames = createAvailableToolNameSet([{ name: 'read' }]);
+
+    expect(resolveProviderToolName('unknown_tool', availableToolNames)).toBeUndefined();
+    expect(resolveProviderToolName('write', availableToolNames)).toBeUndefined();
+    expect(resolveProviderToolName('read')).toBeUndefined();
   });
 });
 

@@ -3,6 +3,7 @@
 // ============================================================================
 
 import type { CamelAgentInput, CamelStatus } from '../agent/camel/camel-types.js';
+import type { Material, PhaseInputSource } from './pipeline-schema.js';
 
 // ---------------------------------------------------------------------------
 // 解析器输出类型
@@ -74,6 +75,14 @@ export interface RunContext {
     repoPath: string;
     /** Pueblo 框架根目录 */
     puebloPath: string;
+    /**
+     * 任务工作目录（绝对路径）：本任务所有过程文件（requirement / meta-pipeline /
+     * analysis / pipeline / artifacts）的读与写基准。
+     *
+     * 与 `repoPath`（代码工作根）严格分离 —— 任务过程文件永远写在 pueblo 的
+     * `.amber/tasks/<taskId>/` 下，不再依赖被操作仓库的写权限。
+     */
+    taskDir: string;
     /** Skill 工作空间路径 */
     skillPath: string;
     /** agent 模板名称 */
@@ -101,14 +110,28 @@ export interface Phase {
     name: string;
     /** Phase 目标描述 */
     goal: string;
+    /** Phase 说明（C-3：生成侧 emit、解析侧回读，供展示/调试） */
+    description?: string;
+    /** Phase 级 agent.md 模板名（C-3：覆盖管线默认 agentTemplate） */
+    agentTemplate?: string;
+    /** Phase 级 skill 模板名（C-3） */
+    skillTemplate?: string;
     /** 关联的 Skill 列表 */
     skills: string[];
     /** 关联的 artifact 模板列表 */
     artifactTemplates: string[];
     /** 前置 Phase ID 列表 */
     dependsOn: string[];
-    /** 输入文件列表（用于向 agent 注入物料文件内容） */
-    input?: { files?: string[] };
+    /** 输入声明：文件 / 上游产物引用 / 声明式文本物料 */
+    input?: {
+        files?: string[];
+        /** 内联文本输入（C-3：随 input 声明透传） */
+        text?: string;
+        /** 声明式文本物料（A-3，§6.1） */
+        materials?: Material[];
+        /** 上游 phase 产物引用（A-3 数据流） */
+        sources?: PhaseInputSource[];
+    };
     /** 输出配置：file 写入文件系统，variable 为变量输出 */
     output?: {
         /** Type of the phase output */
@@ -150,7 +173,7 @@ export interface AmberContext {
     parsedAgent: ParsedMd;
     /** Pipeline 定义 */
     pipeline: PipelineDefinition;
-    /** 已加载的 Skill（key = skill path） */
+    /** 已加载的 Skill（key = SKILL.md 首行 `# <name>`，见 template-resolver.discoverSkills） */
     skills: Map<string, ParsedSkill>;
     /** 已加载的 artifact 模板（key = template name） */
     artifactTemplates: Map<string, ParsedArtifactTemplate>;
@@ -164,48 +187,22 @@ export interface AmberContext {
 // PipelineConfig — 声明式 Manifest 类型（用于 amber init 的 meta-pipeline）
 // ---------------------------------------------------------------------------
 
-/** Pipeline manifest 配置（提示词驱动，区别于 PipelineDefinition） */
-export interface PipelineConfig {
-    pipeline: {
-        name: string;
-        version?: string;
-        description?: string;
-        agentTemplate?: string;
-        outputDir?: string;
-    };
-    phases: Record<string, PhaseConfig>;
-    dependencies?: Record<string, string[]>;
-}
+// Pipeline manifest 契约（单一来源 = pipeline-schema.ts 的 zod schema）
+// ---------------------------------------------------------------------------
+// A-1：契约类型由 schema 经 `z.infer` 派生，此处仅 re-export，避免
+// "运行期校验"与"编译期类型"两套定义漂移（B 类根因）。结构调整请改
+// `pipeline-schema.ts`，不要在此处重定义。
 
-/** 单个 Phase 的 manifest 配置 */
-export interface PhaseConfig {
-    description?: string;
-    agentTemplate?: string;
-    skillTemplate?: string;
-    input?: PhaseInputConfig;
-    output?: PhaseOutputConfig;
-    prompt?: string;
-}
-
-/** Phase 输入配置 */
-export interface PhaseInputConfig {
-    sources?: PhaseInputSource[];
-    text?: string;
-    files?: string[];
-}
-
-/** Phase 输入源（来自上游 phase 的产物） */
-export interface PhaseInputSource {
-    phase: string;
-    type?: 'diagram' | 'code' | 'specification' | 'text';
-}
-
-/** Phase 输出配置 */
-export interface PhaseOutputConfig {
-    type?: 'file' | 'variable';
-    path?: string;
-    name?: string;
-}
+export type {
+    PipelineConfig,
+    PhaseConfig,
+    PhaseInputConfig,
+    PhaseInputSource,
+    PhaseOutputConfig,
+    Material,
+    MaterialKind,
+    MaterialInject,
+} from './pipeline-schema.js';
 
 // ---------------------------------------------------------------------------
 // CLI 参数类型

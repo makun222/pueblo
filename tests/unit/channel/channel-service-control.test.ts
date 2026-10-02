@@ -109,16 +109,89 @@ describe('ChannelService control (飞书窗口)', () => {
     configMock.recordSession.mockClear();
   });
 
-  it('drops plain text while the CLI runtime is busy (原则 1)', async () => {
+  it('queues plain text while the CLI runtime is busy, then drains it when idle (原则 1)', async () => {
     const submitInput = makeSubmitInput();
-    const service = makeService(submitInput, makeControl({ isRuntimeBusy: () => true }));
+    let busy = true;
+    const service = makeService(submitInput, makeControl({ isRuntimeBusy: () => busy }));
     const send = vi.spyOn(service, 'send').mockResolvedValue(undefined);
 
     await service.handleInbound(makeMessage('do something'), makeConfig());
 
+    // Busy → deferred in order, nothing submitted, sender told it is queued.
     expect(submitInput).not.toHaveBeenCalled();
+    expect(service.getPendingInputCount()).toBe(1);
     expect(send).toHaveBeenCalledTimes(1);
-    expect(send.mock.calls[0][1].text).toContain('已丢弃');
+    expect(send.mock.calls[0][1].text).toContain('已排队');
+
+    // The running turn ends (runtime idle) → host drains the queue.
+    busy = false;
+    await service.flushPendingInputs();
+
+    expect(service.getPendingInputCount()).toBe(0);
+    expect(submitInput).toHaveBeenCalledTimes(1);
+    expect(submitInput.mock.calls[0][0]).toMatchObject({ inputText: 'do something' });
+  });
+
+  it('keeps queued input while still busy, and its flush is re-entrant safe', async () => {
+    const submitInput = makeSubmitInput();
+    const service = makeService(submitInput, makeControl({ isRuntimeBusy: () => true }));
+    vi.spyOn(service, 'send').mockResolvedValue(undefined);
+
+    await service.handleInbound(makeMessage('first'), makeConfig());
+    await service.handleInbound(makeMessage('second'), makeConfig());
+
+    // Still busy → nothing drains; order preserved.
+    await service.flushPendingInputs();
+    expect(service.getPendingInputCount()).toBe(2);
+    expect(submitInput).not.toHaveBeenCalled();
+  });
+
+  it('delivers /stop while the CLI runtime is busy so the turn can be aborted (确认点 3)', async () => {
+    const submitInput = makeSubmitInput();
+    const stop = vi.fn(async () => ({ ok: true, message: '已请求停止当前任务。' }));
+    const service = makeService(submitInput, makeControl({ isRuntimeBusy: () => true, stop }));
+    const send = vi.spyOn(service, 'send').mockResolvedValue(undefined);
+
+    await service.handleInbound(makeMessage('/stop'), makeConfig());
+
+    // `/stop` is allowed while busy and never reaches the runtime as input.
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(submitInput).not.toHaveBeenCalled();
+    expect(service.getPendingInputCount()).toBe(0);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0][1].text).toContain('停止当前任务');
+  });
+
+  it('/reset clears the binding AND invokes the host reset hook (registry cleanup)', async () => {
+    const submitInput = makeSubmitInput();
+    const reset = vi.fn(async () => undefined);
+    configMock.binding = { sessionId: 'session-1', selectedSessionId: 'session-1', agentInstanceId: null };
+    const service = makeService(submitInput, makeControl({ reset }));
+    const send = vi.spyOn(service, 'send').mockResolvedValue(undefined);
+
+    await service.handleInbound(makeMessage('/reset'), makeConfig());
+
+    // Binding dropped by the service, host hook fired for runtime-only cleanup.
+    expect(configMock.clearBinding).toHaveBeenCalledTimes(1);
+    expect(reset).toHaveBeenCalledTimes(1);
+    // Never reaches the runtime as a task input.
+    expect(submitInput).not.toHaveBeenCalled();
+    expect(send.mock.calls[0][1].text).toContain('已清除该会话的 channel 绑定');
+  });
+
+  it('/reset still replies when the host reset hook throws (best-effort)', async () => {
+    const submitInput = makeSubmitInput();
+    const reset = vi.fn(async () => {
+      throw new Error('registry boom');
+    });
+    const service = makeService(submitInput, makeControl({ reset }));
+    const send = vi.spyOn(service, 'send').mockResolvedValue(undefined);
+
+    await service.handleInbound(makeMessage('/reset'), makeConfig());
+
+    expect(reset).toHaveBeenCalledTimes(1);
+    expect(configMock.clearBinding).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0][1].text).toContain('已清除该会话的 channel 绑定');
   });
 
   it('still allows read-only /status while busy (确认点 2)', async () => {

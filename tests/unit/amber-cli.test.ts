@@ -1,12 +1,19 @@
-import { describe, expect, test, afterEach } from 'vitest';
+import { describe, expect, test, afterEach, afterAll } from 'vitest';
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { writePhaseArtifact } from '../../src/amber/cli.js';
 
 describe('writePhaseArtifact', () => {
-    const tempRoot = fs.mkdtempSync('amber-cli-test-');
+    // 必须指定 os.tmpdir()，否则 mkdtempSync 会在当前工作目录（仓库根）创建残留
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'amber-cli-test-'));
     const repoPath = path.join(tempRoot, 'repo');
     const testArtifactsDir = path.join(repoPath, 'artifacts');
+
+    afterAll(() => {
+        // 彻底删除临时根目录，避免 amber-cli-test-* 在仓库根残留
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+    });
 
     afterEach(() => {
         // 清理 artifacts/ 下的文件，保留目录结构

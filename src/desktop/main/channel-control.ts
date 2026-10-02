@@ -21,8 +21,9 @@ import type {
   ChannelControl,
   ChannelSessionOption,
   ChannelSessionStatus,
+  ChannelSessionTaskSnapshot,
 } from '../../channel/channel-types';
-import type { AgentProfileTemplate, AgentTaskStatus, Session } from '../../shared/schema';
+import type { AgentProfileTemplate, Session } from '../../shared/schema';
 import type { DesktopRuntimeStatus } from '../shared/ipc-contract';
 
 /** Minimal agent-instance projection the control needs (matches schema.ts). */
@@ -58,12 +59,14 @@ export interface DesktopChannelControlDeps {
     tabId: string | null,
     sessionId: string,
   ) => Promise<{ runtimeStatus: DesktopRuntimeStatus; session: Session | null }>;
-  readonly readSessionTaskStatus: (tabId: string | null, sessionId: string) => Promise<AgentTaskStatus | null>;
+  readonly readSessionTaskStatus: (tabId: string | null, sessionId: string) => Promise<ChannelSessionTaskSnapshot | null>;
   readonly createSession: (
     tabId: string | null,
     title: string,
     agentInstanceId: string | null,
   ) => Promise<DesktopChannelSession>;
+  /** Abort the in-flight turn for the channel tab, when the host can. */
+  readonly stopActiveTurn?: () => Promise<void>;
   /** Active tool-approval batch for the channel, or null (see bridge). */
   readonly pendingApproval?: () => ChannelApprovalPrompt | null;
   /** Answer the active tool-approval batch. */
@@ -78,7 +81,8 @@ interface ChannelControlSnapshot {
   readonly status: DesktopRuntimeStatus | null;
   readonly instances: readonly DesktopChannelAgentInstance[];
   readonly sessions: readonly DesktopChannelSession[];
-  readonly taskStatuses: ReadonlyMap<string, AgentTaskStatus | null>;
+  /** Latest per-session task snapshot (status + goal/summary) surfaced to `/status`. */
+  readonly taskSnapshots: ReadonlyMap<string, ChannelSessionTaskSnapshot | null>;
 }
 
 const EMPTY_SNAPSHOT: ChannelControlSnapshot = {
@@ -86,7 +90,7 @@ const EMPTY_SNAPSHOT: ChannelControlSnapshot = {
   status: null,
   instances: [],
   sessions: [],
-  taskStatuses: new Map(),
+  taskSnapshots: new Map(),
 };
 
 function toAgentOption(
@@ -142,11 +146,11 @@ export function createDesktopChannelControl(deps: DesktopChannelControlDeps): Ch
     const instances = await deps.listAgentInstances(targetTabId);
     const instanceId = status.agentInstanceId ?? null;
     const sessions = instanceId ? await deps.listAgentSessions(targetTabId, instanceId) : [];
-    const taskStatuses = new Map<string, AgentTaskStatus | null>();
+    const taskSnapshots = new Map<string, ChannelSessionTaskSnapshot | null>();
     for (const session of sessions) {
-      taskStatuses.set(session.id, await deps.readSessionTaskStatus(targetTabId, session.id));
+      taskSnapshots.set(session.id, await deps.readSessionTaskStatus(targetTabId, session.id));
     }
-    return { busy: tabState.isSubmitting, status, instances, sessions, taskStatuses };
+    return { busy: tabState.isSubmitting, status, instances, sessions, taskSnapshots };
   };
 
   const refresh = async (): Promise<void> => {
@@ -179,6 +183,16 @@ export function createDesktopChannelControl(deps: DesktopChannelControlDeps): Ch
   return {
     refresh,
     isRuntimeBusy: () => snapshot.busy,
+    stop: deps.stopActiveTurn
+      ? async () => {
+          try {
+            await deps.stopActiveTurn!();
+            return { ok: true, message: '已请求停止当前任务。' };
+          } catch (error) {
+            return { ok: false, message: `中断失败：${(error as Error).message}` };
+          }
+        }
+      : undefined,
 
     listAgents: () =>
       snapshot.instances.map((instance) => toAgentOption(instance, activeInstanceId())),
@@ -244,8 +258,11 @@ export function createDesktopChannelControl(deps: DesktopChannelControlDeps): Ch
         title: session?.title ?? null,
         agentInstanceId: session?.agentInstanceId ?? activeInstanceId(),
         sessionStatus: session?.status ?? null,
-        taskStatus: snapshot.taskStatuses.get(sessionId) ?? null,
-        updatedAt: session?.updatedAt ?? null,
+        taskStatus: snapshot.taskSnapshots.get(sessionId)?.status ?? null,
+        goal: snapshot.taskSnapshots.get(sessionId)?.goal ?? null,
+        outputSummary: snapshot.taskSnapshots.get(sessionId)?.outputSummary ?? null,
+        updatedAt: snapshot.taskSnapshots.get(sessionId)?.updatedAt ?? session?.updatedAt ?? null,
+        deniedSubagentTools: snapshot.taskSnapshots.get(sessionId)?.deniedSubagentTools ?? null,
       };
     },
 

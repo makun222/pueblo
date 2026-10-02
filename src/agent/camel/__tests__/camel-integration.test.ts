@@ -2,6 +2,8 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import { CamelAgent } from '../camel-agent';
 import type { CamelAgentInput } from '../camel-types';
 import { AgentTaskRunner } from '../../task-runner';
+import type { AgentTaskRepository } from '../../task-repository';
+import type { AgentTask } from '../../../shared/schema';
 import { ProviderRegistry } from '../../../providers/provider-registry';
 import type {
   ProviderAdapter,
@@ -25,6 +27,32 @@ class MockDoneProviderAdapter implements ProviderAdapter {
   }
 }
 
+// ── In-memory repository stub ──
+// `executeTurn` persists an `agent_tasks` record up front (to satisfy the
+// tool_invocations FK), so the repository dependency is exercised even in this
+// no-tool integration path. Provide a minimal functional stub rather than an
+// empty object.
+
+function createInMemoryRepository(): AgentTaskRepository {
+  const persistedTasks = new Map<string, AgentTask>();
+
+  return {
+    create(input: Partial<AgentTask>): AgentTask {
+      const task = {
+        ...input,
+        id: input.id ?? `task-${persistedTasks.size + 1}`,
+      } as AgentTask;
+      persistedTasks.set(task.id, task);
+      return task;
+    },
+    update(id: string, patch: Partial<AgentTask>): AgentTask {
+      const task = { ...(persistedTasks.get(id) ?? { id }), ...patch, id } as AgentTask;
+      persistedTasks.set(id, task);
+      return task;
+    },
+  } as unknown as AgentTaskRepository;
+}
+
 // ── Integration Tests ──
 
 describe('CamelAgent integration with AgentTaskRunner.executeTurn', () => {
@@ -46,13 +74,12 @@ describe('CamelAgent integration with AgentTaskRunner.executeTurn', () => {
 
     registry.register(profile, new MockDoneProviderAdapter());
 
-    // AgentTaskRunner.executeTurn does not use the repository or toolService,
-    // so we can safely pass minimal stubs for dependencies not exercised.
+    // executeTurn persists an agent_tasks record, so it needs a working
+    // repository; toolService stays undefined because no tool calls are made.
     runner = new AgentTaskRunner(
       registry,
-      {} as any, // repository — unused by executeTurn
+      createInMemoryRepository(),
       undefined, // toolService — unused unless tool calls are made
-    //  { },        // options
     );
   });
 

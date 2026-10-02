@@ -10,8 +10,13 @@ import {
   schedulePhases,
   collectUpstreamArtifacts,
 } from '../../src/amber/pipeline.js';
-import { createAmberContext, buildPhaseAgentInput, resolveAmberContext } from '../../src/amber/amber-context.js';
-import type { AmberContext, Phase } from '../../src/amber/amber-types.js';
+import {
+  createAmberContext,
+  buildPhaseAgentInput,
+  buildPhaseInputFromResolvedContext,
+  resolveAmberContext,
+} from '../../src/amber/amber-context.js';
+import type { AmberContext, Phase, RunContext } from '../../src/amber/amber-types.js';
 
 const fixturesRoot = path.resolve(__dirname, '..', 'fixtures');
 
@@ -183,10 +188,11 @@ describe('CamelAgentInput assembly', () => {
     sessionId: 'test-session',
     repoPath: '/fake/repo',
     puebloPath: '/fake/pueblo',
+    taskDir: fixturesRoot,
     skillPath: skillsDir,
-    artifactPath: fixturesRoot,
     agentTemplate: agentPath,
     additionalPrompts: [],
+    model: { provider: 'test', name: 'test-model' },
     completedPhases: new Map(),
   };
   const ctx: AmberContext = {
@@ -213,7 +219,14 @@ describe('CamelAgentInput assembly', () => {
   };
 
   function callBuilder(phase: Phase) {
-    return buildPhaseAgentInput(ctx.runContext, ctx.parsedAgent, ctx.pipeline, ctx.skills, phase.id, ctx.artifactTemplates);
+    return buildPhaseAgentInput({
+        runContext: ctx.runContext,
+        parsedAgent: ctx.parsedAgent,
+        pipeline: ctx.pipeline,
+        skills: ctx.skills,
+        phaseId: phase.id,
+        artifactTemplates: ctx.artifactTemplates,
+    });
   }
 
   it('builds valid CamelAgentInput for phase-a', () => {
@@ -263,12 +276,16 @@ describe('Full resolveAmberContext integration', () => {
     skillsDir,
     artifactsDir: fixturesRoot,
     runContext: {
+      runId: 'integration-test',
       sessionId: 'integration-test',
       repoPath: '/fake/repo',
       puebloPath: '/fake/pueblo',
+      taskDir: fixturesRoot,
       skillPath: '/fake/skills',
-      completedPhases: new Map(),
+      agentTemplate: agentPath,
       additionalPrompts: [] as string[],
+      model: { provider: 'test', name: 'test-model' },
+      completedPhases: new Map(),
     },
   });
 
@@ -292,7 +309,7 @@ describe('Full resolveAmberContext integration', () => {
   it('builds CamelAgentInput for all phases without error', () => {
     const schedule = schedulePhases(context.pipeline.phases);
     for (const phase of schedule) {
-      expect(() => buildPhaseAgentInput(phase, context, '/tmp/' + phase.id)).not.toThrow();
+      expect(() => buildPhaseInputFromResolvedContext(phase, context)).not.toThrow();
     }
   });
 });

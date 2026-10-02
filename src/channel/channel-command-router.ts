@@ -90,6 +90,7 @@ const KNOWN_COMMANDS = new Set([
   'pending',
   'approve',
   'approve-all',
+  'stop',
   'deny',
 ]);
 
@@ -130,6 +131,8 @@ export async function runChannelCommand(
       return await runRespondApprovalAll(control, 'allow-all', '✅ 已通过全部待审批请求。');
     case 'deny':
       return await runRespondApprovalAll(control, 'deny', '⛔ 已驳回全部待审批请求。');
+    case 'stop':
+      return await runStop(control);
     default:
       return PLAIN_TEXT;
   }
@@ -314,6 +317,18 @@ async function runRespondApprovalAll(
   return respondToApproval(control, decision, undefined, successNote);
 }
 
+async function runStop(control: ChannelControl): Promise<ChannelCommandOutcome> {
+  if (!control.stop) {
+    return { handled: true, reply: '⚠️ 当前宿主不支持中断正在执行的任务。' };
+  }
+  try {
+    const result = await control.stop();
+    return { handled: true, reply: `${result.ok ? '⏹️' : 'ℹ️'} ${result.message}` };
+  } catch (error) {
+    return { handled: true, reply: `⚠️ 中断失败：${(error as Error).message}` };
+  }
+}
+
 async function respondToApproval(
   control: ChannelControl,
   decision: ChannelApprovalDecision,
@@ -364,6 +379,7 @@ export function formatHelp(): string {
     '/approve <序号>        通过第 N 项（其余将被拒绝）',
     '/approve-all          通过全部待审批项',
     '/deny                 驳回全部待审批项',
+    '/stop                 打断当前正在执行的任务',
     '',
     '非命令文本会直接发给当前会话；以 // 开头表示字面文本。',
   ].join('\n');
@@ -408,6 +424,9 @@ export function formatStatus(status: ChannelSessionStatus): string {
     `• 任务状态：${taskLabel}`,
     `• 目标：${status.goal?.trim() || '—'}`,
     `• 最近输出：${status.outputSummary?.trim() || '—'}`,
+    status.deniedSubagentTools && status.deniedSubagentTools.length > 0
+      ? `• 子代理拒绝：${status.deniedSubagentTools.map((denial) => denial.toolName).join('、')}`
+      : null,
     status.updatedAt ? `• 更新时间：${status.updatedAt.replace('T', ' ').slice(0, 19)}` : null,
   ].filter((line): line is string => line !== null);
   return lines.join('\n');

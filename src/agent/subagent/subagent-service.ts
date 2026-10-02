@@ -7,7 +7,25 @@
 
 import { CamelAgent } from '../camel/camel-agent';
 import type { CamelAgentInput, ExecuteTurnFn, CamelReport } from '../camel/camel-types';
+import type { ToolDenialRecord } from '../task-runner.js';
 import type { SubAgentTask, SubAgentStatus, SubAgentToolDeps } from './subagent-types';
+
+/** D4：把一组工具拒绝记录汇总为一行人类可读警告（供 check_subagent 展示）。 */
+/**
+ * F6：deny 去重的稳定键。
+ *
+ * 原先用 `new Set(task.deniedTools)` 依赖对象引用同一性——同进程内 onToolDenied 与
+ * report.deniedTools 共享同一对象引用时成立，一旦经 IPC / 序列化边界传递即失效，
+ * 会导致同一 deny 被重复计数。这里改用与引用无关的内容键。
+ */
+export function denialKey(denial: ToolDenialRecord): string {
+  return `${denial.taskId}|${denial.toolName}|${denial.reason}`;
+}
+
+function summarizeDenials(denials: readonly ToolDenialRecord[]): string {
+  const toolNames = [...new Set(denials.map((d) => d.toolName))];
+  return `Approval denied for tool(s): ${toolNames.join(', ')}`;
+}
 
 interface ManagedSubAgent {
   controller: AbortController;
@@ -90,8 +108,21 @@ export class SubAgentService {
         onComplete: (report: CamelReport) => {
           task.status = 'completed';
           task.result = report.result ?? undefined;
+          // D4：最终报告里的 deniedTools 兜底合并（正常已由 onToolDenied 实时记录）。
+          // 注意：同一批 deny 会先经 onToolDenied 实时入账，此处必须去重，否则会重复计数。
+          if (report.deniedTools?.length) {
+            const recorded = new Set((task.deniedTools ?? []).map(denialKey));
+            const missing = report.deniedTools.filter((d) => !recorded.has(denialKey(d)));
+            if (missing.length) {
+              task.deniedTools = [...(task.deniedTools ?? []), ...missing];
+              task.warning = summarizeDenials(task.deniedTools);
+            }
+          }
           task.completedAt = Date.now();
-          this.deps.onStatusUpdate?.(taskId, 'completed', { result: report.result ?? undefined });
+          this.deps.onStatusUpdate?.(taskId, 'completed', {
+            result: report.result ?? undefined,
+            ...(task.deniedTools?.length ? { deniedTools: task.deniedTools } : {}),
+          });
           this.drainPending();
         },
         onError: (error: Error) => {
@@ -100,6 +131,12 @@ export class SubAgentService {
           task.completedAt = Date.now();
           this.deps.onStatusUpdate?.(taskId, 'failed', { error: error.message });
           this.drainPending();
+        },
+        // D4：运行中遇到审批拒绝 → 立即记录并主动上报父层（不改变 subagent 的 soft-fail 语义）。
+        onToolDenied: (denial: ToolDenialRecord) => {
+          task.deniedTools = [...(task.deniedTools ?? []), denial];
+          task.warning = summarizeDenials(task.deniedTools);
+          this.deps.onStatusUpdate?.(taskId, 'running', { deniedTools: task.deniedTools });
         },
       },
     ];

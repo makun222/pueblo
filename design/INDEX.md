@@ -43,6 +43,7 @@ design/
 
 | 文档 | 新位置 | 源位置 | 状态 |
 |------|--------|--------|------|
+| amber-repair-plan.md | `design/subsystem/amber-repair-plan.md` | 排查结论（A–G）整理 | 📝 草稿 |
 | loop.md | `design/subsystem/loop.md` | `designs/loop-plan-b.md` / `loop-update-design.md` | ✅ 已迁移（已合并 loop-update.md） |
 | loop-update.md | `design/subsystem/loop-update.md` | `loop-update-design.md` | ⚠️ 已合并到 loop.md，源文件仅保留重定向 |
 | mcp-upgrade.md | `design/subsystem/mcp-upgrade.md` | `designs/mcp-upgrade-1.md` | ✅ 已迁移 |

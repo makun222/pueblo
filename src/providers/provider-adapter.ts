@@ -1,7 +1,13 @@
 import { z } from 'zod';
+import type { BuiltinToolName } from '../shared/schema';
 import { ProviderError } from './provider-errors';
 
-export type ProviderToolName = 'grep' | 'glob' | 'exec' | 'shell_exec' | 'read' | 'edit' | 'write' | 'undo_edit' | 'memo_recall' | (string & {});
+/**
+ * 运行期工具名为开放集合：内置工具、MCP 工具（mcp__*）与自定义工具
+ * （如 spawn_subagent）。内置部分复用 src/shared/schema.ts 的单一常量，
+ * `(string & {})` 保持联合对自定义名开放。
+ */
+export type ProviderToolName = BuiltinToolName | (string & {});
 export type ToolExecutionPolicy = 'free' | 'approval-required';
 
 interface ProviderJsonSchemaStringProperty {
@@ -442,6 +448,13 @@ export type ProviderStepResult =
   | {
       readonly type: 'final';
       readonly outputSummary: string;
+      /**
+       * 仅诊断：DeepSeek 推理模型可能只返回 reasoning_content。
+       * 保留原始推理文本，使上层可以区分「真的空回合」与「只有推理、无正文」。
+       */
+      readonly reasoningContent?: string;
+      /** 仅诊断：SSE 末帧的 finish_reason（'stop' / 'length' / 'tool_calls' / ...）。 */
+      readonly finishReason?: string;
       readonly usage?: ProviderUsage;
       readonly requestMetrics?: ProviderRequestMetrics;
     }
@@ -555,6 +568,13 @@ export interface ProviderRunResult {
   readonly outputSummary: string;
   readonly usage?: ProviderUsage;
   readonly requestMetrics?: ProviderRequestMetrics;
+  /**
+   * F4：终结帧的 finish_reason（'stop' / 'length' / 'tool_calls' / ...）。
+   *
+   * 透传自 provider 的终帧；'length' 表示模型输出被 token 上限截断，
+   * 调用方可据此区分“真的说完”与“被截断”。缺省 undefined 表示 provider 未提供。
+   */
+  readonly finishReason?: string;
 }
 
 export interface ProviderAdapter {
@@ -686,25 +706,47 @@ export function parseProviderEditCompatibleToolArgs(rawArgs: unknown): ProviderE
   throw directResult.error;
 }
 
-export function normalizeProviderToolName(value: string | undefined): ProviderToolName | undefined {
+/**
+ * 由本次 step 广告给模型的工具定义构建“可解析工具名”集合。
+ *
+ * 这是解析合法性的**单一事实来源**：只要工具被 `ToolService.describeTools()` 广告，
+ * 就不需要再改任何适配器白名单即可被解析并执行（注册即可用）。
+ */
+export function createAvailableToolNameSet(
+  tools: readonly { readonly name: string }[],
+): ReadonlySet<string> {
+  return new Set(tools.map((tool) => tool.name.toLowerCase()));
+}
+
+/**
+ * 解析 provider 返回的原始工具名，判定其是否合法。
+ *
+ * 规则（取代旧版硬编码白名单）：
+ * - `mcp__<server>__<tool>` 沿用前缀约定直接放行；
+ * - 其余名称以调用方传入的 `availableToolNames`（来自 `context.availableTools`）为准。
+ *
+ * 未广告的名称返回 `undefined`，调用方据此抛出 `ProviderUnknownToolError`，
+ * 从而既“注册即可用”，又保留对模型幻觉工具名的防御。
+ */
+export function resolveProviderToolName(
+  value: string | undefined,
+  availableToolNames?: ReadonlySet<string>,
+): ProviderToolName | undefined {
   const normalizedValue = value?.trim().toLowerCase();
+  if (!normalizedValue) {
+    return undefined;
+  }
+
   // MCP tools use naming convention: mcp__<serverName>__<toolName>
-  if (normalizedValue?.startsWith('mcp__')) {
+  if (normalizedValue.startsWith('mcp__')) {
     return normalizedValue as ProviderToolName;
   }
-  switch (normalizedValue) {
-    case 'glob':
-    case 'grep':
-    case 'exec':
-    case 'shell_exec':
-    case 'read':
-    case 'edit':
-    case 'write':
-    case 'memo_recall':
-      return normalizedValue;
-    default:
-      return undefined;
+
+  if (availableToolNames?.has(normalizedValue)) {
+    return normalizedValue as ProviderToolName;
   }
+
+  return undefined;
 }
 
 export function getToolExecutionPolicy(toolName: string): ToolExecutionPolicy {

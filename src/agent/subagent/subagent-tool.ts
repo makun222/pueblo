@@ -122,7 +122,8 @@ export function createSubAgentTool(service: SubAgentService): CustomToolProvider
             return {
               status: 'succeeded' as const,
               output: [JSON.stringify(result)],
-              summary: `Sub-agent task ${taskId} status: ${result.status}`,
+              // D4：把审批拒绝摘要直接带进 summary，让父 agent 无需解析 JSON 就能看到并降级/改派。
+              summary: `Sub-agent task ${taskId} status: ${result.status}${result.warning ? ` | ${result.warning}` : ''}`,
             };
           }
 

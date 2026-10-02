@@ -33,6 +33,9 @@ logs/
 .amber/agent-template/
 Skills-*/
 
+# --- amber runtime task workspaces (per-task process files) ---
+/.amber/tasks/
+
 # --- ad-hoc CLI test leftovers ---
 amber-cli-test-*/
 __pycache__/

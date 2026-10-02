@@ -25,11 +25,13 @@ import {
   type ToolApprovalBatchHandler,
   type ToolApprovalDecision,
   type ToolApprovalHandler,
+  type ToolApprovalOrigin,
   type ToolApprovalRequest,
 } from '../agent/task-runner';
 import { InputRouter } from '../commands/input-router';
 import { createAgentCommand } from '../commands/agent-command';
-import type { ChannelAgentOption, ChannelControl, ChannelSessionOption } from '../channel/channel-types';
+import type { ChannelAgentOption, ChannelControl, ChannelSessionOption, ChannelSessionTaskSnapshot } from '../channel/channel-types';
+import { SubAgentDenialRegistry } from '../agent/subagent/subagent-denial-registry';
 import { createModelCommand } from '../commands/model-command';
 import { createProviderCommand } from '../commands/provider-command';
 import { createProviderConfigCommand } from '../commands/provider-config-command';
@@ -162,8 +164,12 @@ async function startCliMode(config: ReturnType<typeof loadAppConfig>, argv: stri
     .name('pueblo')
     .description('Pueblo CLI foundation').allowUnknownOption(true)
     .argument('[commandInput]', 'slash command to execute')
-    .action(async (commandInput?: string) => {
+    .option('--yes', 'auto-approve autonomous (subagent) tool calls without prompting')
+    .option('--allow-tools', 'alias of --yes for autonomous tool approval')
+    .option('--ask-tools', 'prompt for approval before autonomous (subagent) tool calls')
+    .action(async (commandInput?: string, rawOptions?: AutonomousToolFlags) => {
       let resolvedConfig = config;
+      const autonomousOptions = resolveAutonomousToolOptions(rawOptions);
 
       if (!commandInput) {
         if (resolvedConfig.desktopWindow.enabled) {
@@ -171,7 +177,7 @@ async function startCliMode(config: ReturnType<typeof loadAppConfig>, argv: stri
           return;
         }
 
-        const cli = createCliDependencies(resolvedConfig, { mcpClientManager });
+        const cli = createCliDependencies(resolvedConfig, { mcpClientManager, ...autonomousOptions });
 
         try {
           await runInteractiveCliSession(cli);
@@ -182,7 +188,10 @@ async function startCliMode(config: ReturnType<typeof loadAppConfig>, argv: stri
         return;
       }
 
-      const { dispatcher, databaseClose } = createCliDependencies(resolvedConfig, { mcpClientManager });
+      const { dispatcher, databaseClose } = createCliDependencies(resolvedConfig, {
+        mcpClientManager,
+        ...autonomousOptions,
+      });
 
       try {
         const result = await dispatcher.dispatch({ input: commandInput });
@@ -205,7 +214,7 @@ export interface CliDependencies {
   readonly setProviderSelection: (providerId: string, modelId?: string | null) => Promise<DesktopRuntimeStatus>;
   readonly listAgentSessions: (agentInstanceId: string) => AgentSessionSummary[];
   readonly listAgentInstances: () => import('../shared/schema').AgentInstance[];
-  readonly readSessionTaskStatus: (sessionId: string) => import('../shared/schema').AgentTaskStatus | null;
+  readonly readSessionTaskStatus: (sessionId: string) => ChannelSessionTaskSnapshot | null;
   readonly createSession: (
     title: string,
     agentInstanceId: string | null,
@@ -235,6 +244,37 @@ export interface CreateCliDependenciesOptions {
   readonly credentialStore?: CredentialStore;
   readonly pepeWorkerFactory?: PepeWorkerFactory;
   readonly mcpClientManager?: import('../mcp/mcp-client').McpClientManager;
+  /** `--yes` / `--allow-tools`：强制自主场景（subagent）工具放行（D3）。 */
+  readonly allowAutonomousTools?: boolean;
+  /** 将自主场景（subagent）审批升级为人工提示；仅在存在审批通道时生效（D2c）。 */
+  readonly promptAutonomousTools?: boolean;
+}
+
+/** commander 解析后的原始自主审批开关（`--yes` / `--allow-tools` / `--ask-tools`）。 */
+export interface AutonomousToolFlags {
+  readonly yes?: boolean;
+  readonly allowTools?: boolean;
+  readonly askTools?: boolean;
+}
+
+/**
+ * 把 `--yes` / `--allow-tools` / `--ask-tools` 映射为 runner 的自主审批策略选项。
+ *
+ * 优先级：显式放行（`--yes` 或 `--allow-tools`）恒胜出；两者都未给出时才考虑 `--ask-tools`
+ * 升级为人工提示。返回 `{}` 表示不改写默认策略（subagent 默认放行；headless 无审批通道时拒绝）。
+ */
+export function resolveAutonomousToolOptions(
+  flags: AutonomousToolFlags | undefined,
+): Pick<CreateCliDependenciesOptions, 'allowAutonomousTools' | 'promptAutonomousTools'> {
+  if (flags?.yes === true || flags?.allowTools === true) {
+    return { allowAutonomousTools: true };
+  }
+
+  if (flags?.askTools === true) {
+    return { promptAutonomousTools: true };
+  }
+
+  return {};
 }
 
 export interface InteractiveCliSessionOptions {
@@ -460,6 +500,9 @@ export function createCliDependencies(
   const deepSeekAuth = resolveDeepSeekAuth(currentConfig, { credentialStore });
   const providerRegistry = createConfiguredProviderRegistry(currentConfig, { credentialStore });
   const inputAbortSignalContext = new AsyncLocalStorage<AbortSignal | undefined>();
+  // Ambient abort handle for the channel `/stop` command: a channel host can
+  // only cancel a turn it owns, so we track the controller of the in-flight one.
+  let activeTurnAbort: AbortController | null = null;
 
   verifyPersistence(database, currentConfig.databasePath);
 
@@ -553,6 +596,65 @@ export function createCliDependencies(
     },
   });
 
+  // 自主场景（subagent / amber）审批策略：不再依赖 turn-scoped runner 的硬编码 allow-once。
+  // D2(c)/D3：amber 恒放行（无人值守流水线）；subagent 默认放行，可升级为人工提示，
+  //           无审批通道（headless）时拒绝；/fast、/set isAllowALL=true 或 --yes/--allow-tools 时强制放行。
+  // F5：headless（无交互审批通道）下 subagent 工具会被 deny（D3 语义）。
+  // 该策略本身保留，但绝不能静默失败——首次触发时向 stderr 打一条可操作的警告。
+  let autonomousApprovalDenyWarned = false;
+
+  const createAutonomousApproval = (origin: ToolApprovalOrigin): ToolApprovalHandler =>
+    async (request) => {
+      if (origin === 'amber') {
+        return 'allow-once';
+      }
+      if (taskRunner.getAllowAll() || options.allowAutonomousTools === true) {
+        return 'allow-once';
+      }
+      if (options.promptAutonomousTools === true && toolApprovalHandler) {
+        return toolApprovalHandler(request);
+      }
+      if (toolApprovalHandler) {
+        return 'allow-once';
+      }
+      if (!autonomousApprovalDenyWarned) {
+        autonomousApprovalDenyWarned = true;
+        process.stderr.write(
+          '[pueblo] subagent 工具调用被拒绝：当前环境无交互审批通道（headless）。' +
+            '如需在无人值守下放行，请以 --yes / --allow-tools 启动（或运行时 /set isAllowALL=true）。\n',
+        );
+      }
+      return 'deny';
+    };
+
+  const createAutonomousRunner = (origin: 'subagent' | 'amber'): AgentTaskRunner =>
+    new AgentTaskRunner(providerRegistry, taskRepository, toolService, sessionRepository, {
+      autonomousToolApproval: createAutonomousApproval(origin),
+      origin,
+      reportProgress: (message) => {
+        progressReporter?.({
+          title: 'Agent Activity',
+          message,
+        });
+      },
+      reportRequestMetrics: (metrics) => {
+        lastProviderRequestMetrics = {
+          ...metrics,
+          roleCounts: { ...metrics.roleCounts },
+        };
+      },
+      reportAssistantDelta: (text) => {
+        progressReporter?.({
+          title: 'Assistant Draft',
+          message: text,
+        });
+      },
+    });
+
+  // 承载自主策略的 runner 实例：主 runner 保持不动，subagent 与 amber 各自归因。
+  const subAgentRunner = createAutonomousRunner('subagent');
+  const amberRunner = createAutonomousRunner('amber');
+
   // Register sub-agent tools (spawn_subagent / check_subagent) so the main
   // agent's LLM loop can delegate background work to child CamelAgents.
   // Provider / model / session are resolved lazily at spawn time to follow the
@@ -573,11 +675,21 @@ export function createCliDependencies(
     }
     return value;
   };
+  const resolveSubAgentSessionId = (): string =>
+    selectionState.sessionId ?? currentConfig.defaultSessionId ?? 'default';
+  // R1：subagent 运行态的 deny 只存在于 SubAgentService，这里汇总到进程级注册表，
+  // 再由 `readSessionTaskStatus` 折进 `/status` 投影（不持久化到 AgentTask）。
+  const subagentDenialRegistry = new SubAgentDenialRegistry();
   registerSubAgentTools(toolService, {
-    sessionId: () => selectionState.sessionId ?? currentConfig.defaultSessionId ?? 'default',
+    sessionId: resolveSubAgentSessionId,
     providerId: () => requireSelection('provider', resolveSubAgentProviderId()),
     modelId: () => requireSelection('model', resolveSubAgentModelId()),
-    executeTurnFn: taskRunner.executeTurn.bind(taskRunner),
+    executeTurnFn: subAgentRunner.executeTurn.bind(subAgentRunner),
+    onStatusUpdate: (_taskId, _status, extra) => {
+      if (extra?.deniedTools && extra.deniedTools.length > 0) {
+        subagentDenialRegistry.record(resolveSubAgentSessionId(), extra.deniedTools);
+      }
+    },
   });
 
   const sessionService = new SessionService(sessionRepository, memoryService);
@@ -1503,10 +1615,23 @@ export function createCliDependencies(
   // CLI loop so channel input can observe "CLI is busy" via runtimeActiveTurns).
   const submitInputHandler = async (input: IpcInputEnvelope, signal?: AbortSignal) => {
     runtimeActiveTurns += 1;
+    // When the caller brings no signal (e.g. channel input), install one so a
+    // later `/stop` can abort this turn; otherwise use the caller's.
+    const controller = signal ? null : new AbortController();
+    if (controller) {
+      activeTurnAbort = controller;
+    }
     try {
-      return await inputAbortSignalContext.run(signal, () => inputRouter.route(input));
+      return await inputAbortSignalContext.run(signal ?? controller?.signal, () => inputRouter.route(input));
     } finally {
+      if (controller && activeTurnAbort === controller) {
+        activeTurnAbort = null;
+      }
       runtimeActiveTurns -= 1;
+      // Runtime is idle again — drain channel input that arrived while busy.
+      if (runtimeActiveTurns === 0) {
+        void channelService.flushPendingInputs();
+      }
     }
   };
   // Set up channel (IM integration) service
@@ -1609,8 +1734,21 @@ export function createCliDependencies(
         updatedAt: latest?.completedAt ?? latest?.createdAt ?? session?.updatedAt ?? null,
       };
     },
+    stop: async () => {
+      if (!activeTurnAbort) {
+        return { ok: false, message: '当前没有正在执行的任务。' };
+      }
+      activeTurnAbort.abort();
+      return { ok: true, message: '已请求停止当前任务。' };
+    },
     reset: async () => {
+      const abandonedSessionId = selectionState.sessionId;
       await syncSelectionFromSession(currentConfig.defaultSessionId ?? null);
+      // R1: subagent denials are runtime-only; drop the abandoned session's
+      // records so a stale list never survives /reset into the next selection.
+      if (abandonedSessionId) {
+        subagentDenialRegistry.clear(abandonedSessionId);
+      }
     },
   };
 
@@ -1783,10 +1921,10 @@ export function createCliDependencies(
       const repoPath = process.cwd();
 
       // Step 1: Run meta-pipeline to generate the actual pipeline via AI analysis
-      await amberRun(['--pipeline', result.metaPipelinePath, '--repo-path', repoPath], taskRunner.executeTurn.bind(taskRunner));
+      await amberRun(['--pipeline', result.metaPipelinePath, '--repo-path', repoPath], amberRunner.executeTurn.bind(amberRunner));
 
       // Step 2: Run the generated pipeline
-      await amberRun(['--pipeline', result.pipelinePath, '--repo-path', repoPath], taskRunner.executeTurn.bind(taskRunner));
+      await amberRun(['--pipeline', result.pipelinePath, '--repo-path', repoPath], amberRunner.executeTurn.bind(amberRunner));
 
       return successResult('Pipeline generated and executed',
         `Pipeline generated and executed successfully at ${result.pipelinePath}. Meta: ${result.metaPipelinePath}`);
@@ -1893,7 +2031,20 @@ export function createCliDependencies(
     channelService,
     createSessionForChannel,
     listAgentInstances: () => agentInstanceRepository.list(),
-    readSessionTaskStatus: (sessionId: string) => taskRepository.listBySession(sessionId).at(-1)?.status ?? null,
+    readSessionTaskStatus: (sessionId: string) => {
+      const latest = taskRepository.listBySession(sessionId).at(-1) ?? null;
+      if (!latest) return null;
+      const deniedSubagentTools = subagentDenialRegistry
+        .get(sessionId)
+        .map((denial) => ({ toolName: denial.toolName, reason: denial.reason }));
+      return {
+        status: latest.status,
+        goal: latest.goal ?? null,
+        outputSummary: latest.outputSummary ?? null,
+        updatedAt: latest.completedAt ?? latest.createdAt ?? null,
+        deniedSubagentTools,
+      };
+    },
     createSession: (title: string, agentInstanceId: string | null) => {
       const session = sessionService.createSession(
         title,

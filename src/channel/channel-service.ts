@@ -62,6 +62,18 @@ const READ_ONLY_CHANNEL_COMMANDS = new Set([
   'deny',
 ]);
 
+/**
+ * Upper bound on queued inbound messages while the CLI runtime is busy. Prevents
+ * an unbounded backlog if a long turn never yields; overflow is reported back to
+ * the sender rather than silently dropped.
+ */
+const MAX_PENDING_INPUTS = 20;
+
+interface PendingInbound {
+  message: InboundMessage;
+  config: ChannelConfig;
+}
+
 interface ActiveChannel {
   config: ChannelConfig;
   adapter: ChannelAdapter;
@@ -74,6 +86,10 @@ function buildChannelWindowId(channelId: string, kind: string): string {
 export class ChannelService {
   private readonly active = new Map<string, ActiveChannel>();
   private readonly handlers = new Map<string, ChannelEventHandler>();
+  /** Inbound plain-text messages deferred because the runtime was busy. */
+  private readonly pendingInputs: PendingInbound[] = [];
+  /** Coalesces concurrent drains so two flushes never step on each other. */
+  private flushingPending = false;
   private disposed = false;
 
   constructor(private readonly deps: ChannelServiceDependencies) {}
@@ -192,8 +208,11 @@ export class ChannelService {
     // "/" control commands operate the CLI runtime selection without the LLM.
     const commandInvocation = this.deps.control ? parseChannelCommand(message.text ?? '') : null;
     if (commandInvocation && this.deps.control) {
-      const readOnly = READ_ONLY_CHANNEL_COMMANDS.has(commandInvocation.command);
-      if (busy && !readOnly) {
+      // `/stop` must reach the host even while busy — that is precisely when
+      // it is useful — so it joins the read-only set as "safe while busy".
+      const allowedWhileBusy =
+        READ_ONLY_CHANNEL_COMMANDS.has(commandInvocation.command) || commandInvocation.command === 'stop';
+      if (busy && !allowedWhileBusy) {
         await this.safeReply(
           message.channelId,
           message.externalConversationId,
@@ -205,6 +224,14 @@ export class ChannelService {
       if (outcome.handled) {
         if (outcome.reset) {
           await clearChannelBinding(message.channelId, message.externalConversationId);
+          // Host hook: drop runtime-only state tied to the abandoned selection
+          // (e.g. the subagent denial registry). Best-effort so a host failure
+          // still yields the reset reply below.
+          try {
+            await this.deps.control?.reset?.();
+          } catch (err) {
+            channelLogger.warn('[handleInbound] control.reset() failed (continuing):', err);
+          }
         } else if (outcome.selection) {
           await recordChannelSelection(message.channelId, message.externalConversationId, outcome.selection);
         }
@@ -216,13 +243,26 @@ export class ChannelService {
     }
 
     // Plain text is a task input for the CLI runtime — never preempt a CLI turn.
+    // Instead of dropping it, defer it in order and let the host drain the queue
+    // once the running turn completes (see `flushPendingInputs`).
     if (busy) {
-      channelDebugLog('[handleInbound] runtime busy (CLI turn in progress) → dropping channel input');
-      await this.safeReply(
-        message.channelId,
-        message.externalConversationId,
-        '⏸️ CLI 正在执行任务，飞书消息已丢弃（暂不排队）。可发 /status 查看进度。',
-      );
+      if (this.enqueuePendingInput(message, config)) {
+        channelDebugLog(
+          `[handleInbound] runtime busy (CLI turn in progress) → queued channel input (depth=${this.pendingInputs.length})`,
+        );
+        await this.safeReply(
+          message.channelId,
+          message.externalConversationId,
+          `⏸️ CLI 正在执行任务，飞书消息已排队（第 ${this.pendingInputs.length} 位），当前任务完成后会自动执行。可发 /status 查看进度。`,
+        );
+      } else {
+        channelDebugLog('[handleInbound] runtime busy and queue full → rejecting channel input');
+        await this.safeReply(
+          message.channelId,
+          message.externalConversationId,
+          `⏸️ CLI 正在执行任务，排队已满（上限 ${MAX_PENDING_INPUTS} 条），本条消息未入队。可发 /status 查看进度。`,
+        );
+      }
       return;
     }
 
@@ -265,6 +305,49 @@ export class ChannelService {
         err instanceof Error ? err.message : 'Internal error',
       );
     }
+  }
+
+  /**
+   * Drain queued inbound messages once the host runtime is idle.
+   *
+   * The host calls this after a turn completes (CLI `submitInputHandler`,
+   * desktop `submit-input` handler). Safe to call spuriously: concurrent calls
+   * coalesce, and messages that still find the runtime busy are pushed back in
+   * order so the queue survives.
+   */
+  async flushPendingInputs(): Promise<void> {
+    if (this.flushingPending) return;
+    this.flushingPending = true;
+    try {
+      while (this.pendingInputs.length > 0) {
+        if (this.deps.control?.isRuntimeBusy?.() ?? false) {
+          break;
+        }
+        const next = this.pendingInputs.shift();
+        if (!next) break;
+        try {
+          await this.handleInbound(next.message, next.config);
+        } catch (err) {
+          channelLogger.error('[flushPendingInputs] failed to drain queued input:', err);
+        }
+      }
+    } finally {
+      this.flushingPending = false;
+    }
+  }
+
+  /** Number of inbound messages currently deferred (busy runtime). */
+  getPendingInputCount(): number {
+    return this.pendingInputs.length;
+  }
+
+  /** Enqueue a deferred inbound message; returns false when the queue is full. */
+  private enqueuePendingInput(message: InboundMessage, config: ChannelConfig): boolean {
+    if (this.pendingInputs.length >= MAX_PENDING_INPUTS) {
+      return false;
+    }
+    this.pendingInputs.push({ message, config });
+    return true;
   }
 
   /**

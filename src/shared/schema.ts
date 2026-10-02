@@ -512,8 +512,34 @@ export const commandActionSchema = z.object({
   createdAt: z.string().datetime(),
 });
 
+/**
+ * 内置工具名（由运行期 task-runner / ToolService 直接实现）。
+ * 这是该列表的**唯一真相来源**，`ToolExecutionResult`（src/tools/glob-tool.ts）
+ * 与 `ProviderToolName`（src/providers/provider-adapter.ts）均复用它。
+ * 新增内置工具时只改这里，勿在多处复制列表。
+ */
+export const BUILTIN_TOOL_NAMES = [
+  'grep',
+  'glob',
+  'exec',
+  'shell_exec',
+  'read',
+  'edit',
+  'write',
+  'undo_edit',
+  'memo_recall',
+] as const;
+export type BuiltinToolName = (typeof BUILTIN_TOOL_NAMES)[number];
+
+/**
+ * 运行期注册的自定义工具（既非内置、也非 MCP）。
+ * 目前由 sub-agent bridge 注册：spawn_subagent / check_subagent。
+ */
+export const SUBAGENT_TOOL_NAMES = ['spawn_subagent', 'check_subagent'] as const;
+
 export const toolNameSchema = z.union([
-  z.enum(['grep', 'glob', 'exec', 'shell_exec', 'read', 'edit', 'write', 'undo_edit', 'memo_recall']),
+  z.enum(BUILTIN_TOOL_NAMES),
+  z.enum(SUBAGENT_TOOL_NAMES),
   z.string().regex(/^mcp__/),
 ]);
 export const toolResultStatusSchema = z.enum(['succeeded', 'failed', 'empty']);

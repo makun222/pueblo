@@ -151,6 +151,23 @@ export class ToolService {
     this.customToolProviders.push(provider);
   }
 
+  /**
+   * Resolves the execution policy for any tool name using a single source of
+   * truth: custom providers declare their own policy (defaulting to 'free',
+   * consistent with describeTools()), and everything else falls back to the
+   * built-in policy resolver.
+   */
+  getToolPolicy(toolName: string): ToolExecutionPolicy {
+    for (const provider of this.customToolProviders) {
+      const definition = provider.getDefinitions().find((entry) => entry.name === toolName);
+      if (definition) {
+        return definition.executionPolicy ?? 'free';
+      }
+    }
+
+    return getToolExecutionPolicy(toolName);
+  }
+
   getDefaultExecutionCwd(): string {
     return this.resolveDefaultExecutionCwd();
   }
@@ -327,6 +344,9 @@ export class ToolService {
       case 'grep':
       case 'read':
       case 'undo_edit':
+      default:
+        // Covers custom/MCP/unknown tools so describeApproval never returns
+        // undefined (which previously crashed approval-request construction).
         return {
           title: `Allow ${input.toolName} to run?`,
           summary: `${input.toolName}: ${JSON.stringify(input.args)}`,

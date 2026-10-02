@@ -87,6 +87,24 @@ export function discoverArtifactTemplates(
 // ---------------------------------------------------------------------------
 
 /**
+ * 按名称在 skills Map 中查找 ParsedSkill。
+ * 匹配策略：先按 Map key（= SKILL.md 首行 `# <name>`）精确匹配，再遍历 skill.name 匹配。
+ */
+export function resolveSkillByName(
+    skillName: string,
+    skills: Map<string, ParsedSkill>,
+): ParsedSkill | undefined {
+    const direct = skills.get(skillName);
+    if (direct) return direct;
+
+    for (const [, skill] of skills) {
+        if (skill.name === skillName) return skill;
+    }
+
+    return undefined;
+}
+
+/**
  * 按名称在 artifact 模板 Map 中查找。
  * 支持短名匹配："task-stream-a" ↔ "task-stream-a"
  */
