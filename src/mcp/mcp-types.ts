@@ -22,6 +22,15 @@ export interface McpServerConfig {
   apiKeyName?: string;
   /** Optional discovery source tag for UI grouping */
   source?: 'manual' | 'builtin' | 'local-scan';
+  /**
+   * Per-server `tools/call` timeout in ms (default 30000).
+   *
+   * Some tools legitimately take tens of seconds (e.g. a vision model reading a
+   * 3 MP photo ~= 53 s on diagram-read). Keeping the timeout on the server entry
+   * means the wall lives next to the tool that needs it, instead of every slow
+   * call having to become an async job.
+   */
+  requestTimeoutMs?: number;
 }
 
 /** Full persisted configuration shape */

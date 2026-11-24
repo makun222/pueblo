@@ -4,7 +4,11 @@
 
 import { spawn, type ChildProcess } from 'child_process';
 import { createInterface, type Interface as ReadlineInterface } from 'readline';
-import type { McpServerConfig, McpConnectionState, McpToolDefinition } from './mcp-types';
+import type {
+  McpServerConfig,
+  McpConnectionState,
+  McpToolDefinition,
+} from './mcp-types';
 import { appLogger } from '../utils/logger.js';
 import {
   buildRequest,
@@ -18,8 +22,25 @@ import {
 // ─── Constants ───────────────────────────────────────────────────────────
 
 const DEFAULT_TIMEOUT_MS = 30_000;
-const PING_INTERVAL_MS = 30_000;
+/** Upper bound for `McpServerConfig.requestTimeoutMs` (runaway values would hang a turn). */
+export const MAX_REQUEST_TIMEOUT_MS = 600_000;
 const MAX_STARTUP_MS = 10_000;
+
+/**
+ * Resolve the effective per-request timeout for a server config.
+ * Invalid values (negative / NaN / non-number) fall back to the 30s default;
+ * oversized values are clamped so a bad config cannot hang a whole turn.
+ */
+export function resolveRequestTimeoutMs(configured: unknown): number {
+  if (
+    typeof configured !== 'number' ||
+    !Number.isFinite(configured) ||
+    configured <= 0
+  ) {
+    return DEFAULT_TIMEOUT_MS;
+  }
+  return Math.min(configured, MAX_REQUEST_TIMEOUT_MS);
+}
 
 // ─── Pending Request Map ─────────────────────────────────────────────────
 
@@ -37,6 +58,7 @@ export class McpConnection {
   private pending = new Map<string | number, PendingRequest>();
   private pingInterval: NodeJS.Timeout | null = null;
   private serverId = '';
+  private requestTimeoutMs = DEFAULT_TIMEOUT_MS;
   private _disposed = false;
   private processExited = false;
 
@@ -73,7 +95,11 @@ export class McpConnection {
 
     return new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => {
-        reject(new Error(`MCP server "${config.id}" startup timed out after ${MAX_STARTUP_MS}ms`));
+        reject(
+          new Error(
+            `MCP server "${config.id}" startup timed out after ${MAX_STARTUP_MS}ms`,
+          ),
+        );
       }, MAX_STARTUP_MS);
 
       try {
@@ -85,6 +111,9 @@ export class McpConnection {
 
         this.process = child;
         this.serverId = config.id;
+        this.requestTimeoutMs = resolveRequestTimeoutMs(
+          config.requestTimeoutMs,
+        );
 
         // Handle stderr (log but don't treat as error)
         child.stderr?.on('data', (data: Buffer) => {
@@ -101,12 +130,18 @@ export class McpConnection {
         // Handle process exit
         child.on('exit', (code, signal) => {
           this.processExited = true;
-          appLogger.debug(`[MCP:${config.id}] Process exited code=${code} signal=${signal} pending=${this.pending.size}`);
+          appLogger.debug(
+            `[MCP:${config.id}] Process exited code=${code} signal=${signal} pending=${this.pending.size}`,
+          );
           this.cleanup();
           // Reject all pending requests
-          for (const [id, pending] of this.pending) {
+          for (const pending of this.pending.values()) {
             clearTimeout(pending.timer);
-            pending.reject(new Error(`MCP server "${config.id}" process exited with code ${code}`));
+            pending.reject(
+              new Error(
+                `MCP server "${config.id}" process exited with code ${code}`,
+              ),
+            );
           }
           this.pending.clear();
         });
@@ -117,17 +152,23 @@ export class McpConnection {
 
         child.on('error', (err) => {
           clearTimeout(timer);
-          reject(new Error(`Failed to start MCP server "${config.id}": ${err.message}`));
+          reject(
+            new Error(
+              `Failed to start MCP server "${config.id}": ${err.message}`,
+            ),
+          );
         });
 
         // Send initialize request
-        this.sendInitialize().then(() => {
-          clearTimeout(timer);
-          resolve();
-        }).catch((err) => {
-          clearTimeout(timer);
-          reject(err);
-        });
+        this.sendInitialize()
+          .then(() => {
+            clearTimeout(timer);
+            resolve();
+          })
+          .catch((err) => {
+            clearTimeout(timer);
+            reject(err);
+          });
       } catch (err) {
         clearTimeout(timer);
         reject(err);
@@ -194,12 +235,20 @@ export class McpConnection {
 
   // ─── Request / Response ────────────────────────────────────────────────
 
-  private async sendRequest(method: string, params?: unknown, timeout?: number): Promise<JsonRpcResponse> {
+  private async sendRequest(
+    method: string,
+    params?: unknown,
+    timeout?: number,
+  ): Promise<JsonRpcResponse> {
     if (this.processExited) {
-      throw new Error(`MCP process for "${this.serverId}" already exited, cannot send request "${method}"`);
+      throw new Error(
+        `MCP process for "${this.serverId}" already exited, cannot send request "${method}"`,
+      );
     }
     if (!this.process?.stdin?.writable) {
-      appLogger.debug(`[MCP:${this.serverId}] Cannot send request "${method}": stdin not writable (processExited=${this.processExited})`);
+      appLogger.debug(
+        `[MCP:${this.serverId}] Cannot send request "${method}": stdin not writable (processExited=${this.processExited})`,
+      );
       throw new Error('MCP connection not established');
     }
 
@@ -209,15 +258,23 @@ export class McpConnection {
     return new Promise<JsonRpcResponse>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(request.id);
-        appLogger.debug(`[MCP:${this.serverId}] Request "${method}" id=${request.id} timed out after ${actualTimeout}ms`);
-        reject(new Error(`MCP request "${method}" timed out after ${actualTimeout}ms`));
+        appLogger.debug(
+          `[MCP:${this.serverId}] Request "${method}" id=${request.id} timed out after ${actualTimeout}ms`,
+        );
+        reject(
+          new Error(
+            `MCP request "${method}" timed out after ${actualTimeout}ms`,
+          ),
+        );
       }, actualTimeout);
 
       this.pending.set(request.id, { resolve, reject, timer });
 
       try {
         const data = JSON.stringify(request) + '\n';
-        appLogger.debug(`[MCP:${this.serverId}] >> ${method} id=${request.id} pending=${this.pending.size}`);
+        appLogger.debug(
+          `[MCP:${this.serverId}] >> ${method} id=${request.id} pending=${this.pending.size}`,
+        );
         this.process!.stdin!.write(data);
       } catch (err) {
         clearTimeout(timer);
@@ -253,18 +310,24 @@ export class McpConnection {
 
   private sendNotification(method: string, params?: unknown): void {
     if (this.processExited) {
-      appLogger.debug(`[MCP:${this.serverId}] Cannot send notification "${method}": process already exited`);
+      appLogger.debug(
+        `[MCP:${this.serverId}] Cannot send notification "${method}": process already exited`,
+      );
       return;
     }
     if (!this.process?.stdin?.writable) {
-      appLogger.debug(`[MCP:${this.serverId}] Cannot send notification "${method}": stdin not writable (processExited=${this.processExited})`);
+      appLogger.debug(
+        `[MCP:${this.serverId}] Cannot send notification "${method}": stdin not writable (processExited=${this.processExited})`,
+      );
       return;
     }
     const notification = buildNotification(method, params);
     try {
       this.process.stdin.write(JSON.stringify(notification) + '\n');
     } catch (err) {
-      appLogger.debug(`[MCP:${this.serverId}] Write failed for notification "${method}": ${err instanceof Error ? err.message : String(err)}`);
+      appLogger.debug(
+        `[MCP:${this.serverId}] Write failed for notification "${method}": ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   }
 
@@ -282,15 +345,24 @@ export class McpConnection {
   // ─── Tool Execution ────────────────────────────────────────────────────
 
   /** Execute a tool on this server */
-  async callTool(name: string, args: Record<string, unknown>): Promise<unknown> {
+  async callTool(
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<unknown> {
     try {
-      const response = await this.sendRequest('tools/call', {
-        name,
-        arguments: args,
-      });
+      const response = await this.sendRequest(
+        'tools/call',
+        {
+          name,
+          arguments: args,
+        },
+        this.requestTimeoutMs,
+      );
 
       if (response.error) {
-        throw new Error(`MCP tools/call failed | serverId=${this.serverId} name="${name}" | ${response.error.message}`);
+        throw new Error(
+          `MCP tools/call failed | serverId=${this.serverId} name="${name}" | ${response.error.message}`,
+        );
       }
 
       return response.result;
@@ -299,7 +371,9 @@ export class McpConnection {
       // with serverId and toolName context, unless already enriched by the block above
       const message = err instanceof Error ? err.message : String(err);
       if (!message.includes('serverId=')) {
-        throw new Error(`MCP tools/call failed | serverId=${this.serverId} name="${name}" | ${message}`);
+        throw new Error(
+          `MCP tools/call failed | serverId=${this.serverId} name="${name}" | ${message}`,
+        );
       }
       throw err;
     }

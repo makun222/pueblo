@@ -44,21 +44,36 @@ export async function saveConfig(config: McpServersConfig): Promise<void> {
   if (!existsSync(configDir)) {
     await mkdir(configDir, { recursive: true });
   }
-  await writeFile(configPath, JSON.stringify({ servers: config.servers }, null, 2), 'utf-8');
+  await writeFile(
+    configPath,
+    JSON.stringify({ servers: config.servers }, null, 2),
+    'utf-8',
+  );
 }
 
 /** Get a single server config by id */
-export async function getServerConfig(serverId: string): Promise<McpServerConfig | null> {
+export async function getServerConfig(
+  serverId: string,
+): Promise<McpServerConfig | null> {
   const config = await loadConfig();
   return config.servers.find((s) => s.id === serverId) ?? null;
 }
 
 /** Add or update a server configuration */
-export async function upsertServerConfig(config: McpServerConfig): Promise<void> {
+export async function upsertServerConfig(
+  config: McpServerConfig,
+): Promise<void> {
   const current = await loadConfig();
   const idx = current.servers.findIndex((s) => s.id === config.id);
   if (idx >= 0) {
-    current.servers[idx] = config;
+    const existing = current.servers[idx];
+    current.servers[idx] = {
+      ...config,
+      // requestTimeoutMs is edited in mcp-servers.json, not in the desktop form.
+      // Preserve it when a form-driven update omits the field, otherwise simply
+      // opening and saving a server silently drops its long-running-tool budget.
+      requestTimeoutMs: config.requestTimeoutMs ?? existing.requestTimeoutMs,
+    };
   } else {
     current.servers.push(config);
   }
