@@ -16,13 +16,15 @@ S0 只回答一个问题：**M1（单次整图 VLM + IR 归一化 + 确定性校
 
 ### 1.1 样本（`tests/fixtures/diagrams/`）
 
-| 文件     | 尺寸      | 体积    | sha256(前 12)  | 类型 | 来源特征                                                                    |
-| -------- | --------- | ------- | -------------- | ---- | --------------------------------------------------------------------------- |
-| `t1.png` | 1215×303  | 29 KB   | `6ec77e8d3527` | 几何 | 印刷体，四边形 ABCD + 对角线，∠1–∠4 角标                                    |
-| `t2.jpg` | 1211×287  | 24 KB   | `c825acbadd9d` | 几何 | 印刷体，A/B/C 共线 + D/E + M/N 交点，含题干“DN=CN=EM=AM，∠D=∠E，求证 AB=BC” |
-| `t3.jpg` | 1868×3064 | 3.36 MB | `7e1adf0f7c8f` | 电路 | 拍照（倾斜、装订线反光、含手写答案）：电源 + K + L1/L2/L3 串联 + V1/V2/V3   |
+| 文件                         | 尺寸      | 体积    | sha256(前 12)  | 类型 | 来源特征                                                                                                                             |
+| ---------------------------- | --------- | ------- | -------------- | ---- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `t1.png`                     | 1215×303  | 29 KB   | `6ec77e8d3527` | 几何 | 印刷体，四边形 ABCD + 对角线，∠1–∠4 角标                                                                                             |
+| `t2.jpg`                     | 1211×287  | 24 KB   | `c825acbadd9d` | 几何 | 印刷体，A/B/C 共线 + D/E + M/N 交点，含题干“DN=CN=EM=AM，∠D=∠E，求证 AB=BC”                                                          |
+| `t3.jpg`                     | 1868×3064 | 3.36 MB | `7e1adf0f7c8f` | 电路 | 拍照（倾斜、装订线反光、含手写答案）：电源 + K + L1/L2/L3 串联 + V1/V2/V3                                                            |
+| `h1-hand-right-triangle.png` | 1200×900  | 37 KB   | `5bf8e020207d` | 几何 | 合成手绘风（抖动单线 + 纸纹 + 0.55° 旋转）：等腰 Rt△ABC，CH⊥AB，双刻度 CA/CB、单刻度 AH/HB，C/H 直角方块；GT 见同名 `.expected.json` |
+| `h2-hand-parallelogram.png`  | 1200×900  | 40 KB   | `0146dc87eac5` | 几何 | 合成手绘风：平行四边形 ABCD，AB/DC 单箭头、AD/BC 双箭头，对角线 AC 上中点 M + 双刻度，∠1/∠2 角弧；GT 见同名 `.expected.json`         |
 
-**样本量结论：电路只有 1 张，不足以做统计意义的精度基线。** 本文件给出的是“可用性判定 + 失败模式清单”，不是精度报告。
+**样本量结论：手绘几何已补到 2 张（均为合成手绘风，非真实拍照），电路仍只有 1 张 —— 仍不足以做统计意义的精度基线。** 本文件给出的是“可用性判定 + 失败模式清单”，不是精度报告。手绘图 GT 为人工按可见标记标注，允许 `alternatives`（例如直角在 H 处可由 HA 或 HB 表达），按“标签对”而非模型 id 对齐。
 
 ---
 
@@ -157,7 +159,48 @@ overlay 复核（2× 放大叠加图，VLM 判读 + V3 单点 4× 复核）：8 
 1. **M1 契约在真实图上首次被满足**：t3 的 8 个元件全部带 2 个 terminals，16/16 terminal 落在导线端点上，说明“terminals + wires + junctions”这套契约模型能执行，不是纸面设计。
 2. **M1 输出不能直接进 M2**：junction 重复率 47.5%、wire 重复 2 条、悬空端点 5.4%，且校验器对此零告警。M2 前必须补确定性归一化。
 3. **几何侧的真实缺口是词汇表**：`equal_angle` 缺失导致∠1=∠2 只能进 unknowns；`angle_value` 强制带数值，无法表达“相等但未知度数”。
-4. **精度基线不成立**：n=1 电路图 + 同源 VLM GT，且 GT 已实测出错一次。任何“召回 100%”的表述都不可信。
+4. **精度基线不成立**：n=1 电路图 + 2 印刷几何 + 2 合成手绘（§3.5），且 t3 的 GT 已实测出错一次。任何“召回 100%”的表述都不可信；手绘侧目前是结构召回 1/11、几何一致召回 0/11。
+
+### 3.5 手绘几何 top-up（2026-11-28，P2 样本）
+
+新增 `h1`/`h2` 两张合成手绘风几何图（尺寸/来源见 §1.1），每张连续跑 2 次 `read_diagram`（`zhipu / glm-4.6v`，`temperature=0.1`，无 seed）。GT 在 `.expected.json` 里按点标签对标注，评测脚本见 §5。两种口径分开记：
+
+- **结构召回**：约束的 type + subjects 与 GT 对上，且 subjects 全部解析到已存在的点/线段、非退化。
+- **几何一致召回**：在结构召回基础上，该校验不产生 `fail`。
+
+| 指标             | h1 run1            | h1 run2            | h2 run1                 | h2 run2                 |
+| ---------------- | ------------------ | ------------------ | ----------------------- | ----------------------- |
+| GT 约束数        | 7                  | 7                  | 4                       | 4                       |
+| 点 / 线段 / 标记 | 4 / 4 / 5          | 4 / 4 / 5          | 5 / 5 / 4               | 5 / 5 / 4               |
+| 结构召回         | **1/7**（E3）      | **0/7**            | **0/4**                 | **0/4**                 |
+| 几何一致召回     | 0/7                | 0/7                | 0/4                     | 0/4                     |
+| `validation`     | fail 9 / unknown 2 | fail 7 / unknown 2 | ok / fail 0 / unknown 2 | ok / fail 0 / unknown 2 |
+| `ir.unknowns`    | 0                  | 0                  | 0                       | 0                       |
+
+逐图判读：
+
+**h1（直角 + 垂线 + 梯度等长）**
+
+- 点 4/4、线段 4/4（`AB, BC, AC, CH`）、标记 5/5 都在，说明**标记层（right_angle ×2、equal_length ×3）是稳的**，两次采样完全一致。
+- `right_angle → perpendicular` 展开正常（C、H 两处都产出），**但 `angle_value=90` 两次都没产出**：直角标记只映射成垂直，不映射成角度值（E2/E6 双漏）。
+- 模型在标记 subjects 里用了 `AH`/`HB`，却没有声明这两条线段（只声明整条 `AB`）→ `references` fail ×3 + `constraint_subject_unresolved` ×3；E5 结构性不可解析。E4 写的是 `CH ⊥ AH`（应为 `CH ⊥ AB`），因为 `AH` 不存在而降级 unknown。
+- 坐标噪声直接击穿容差：AC/BC 长度相对误差 **11.9%**（阈值 1%），垂直残差 0.0254 / 0.0130（阈值 0.001 ≈ 0.057°）。run1 的唯一结构命中 E3 因此仍是几何 fail。
+- run2 更糟：双刻度被归成 `equal_length(AC,AC)` / `(BC,BC)`，**退化约束静默通过**（同两条线长度必然相等），`failCount` 从 9 降到 7，但语义没有变好。
+
+**h2（平行四边形 + 中点 + 内错角）**
+
+- 点 5/5、线段 5/5、标记 4/4 都在，`provenance.notes` 还用文字写了“AB ∥ CD、AD ∥ BC”，但**平行约束一条都没产出**。
+- 两个等长标记各自只有单个 subject（`equal_length(AC)`），被校验器判 `constraint_subjects: unknown`；`validation.ok = true` 只是在“无 fail”意义下成立，**不代表约束可用**。
+- 角度弧归属不稳定：run1 是 `DA,AB` / `BC,CD`，run2 变成 `AB,AC` / `BC,AC`（后者仍不是 ∠ACD 的 `CA,CD`）。两次都没有把 “∠1=∠2” 展开成 `equal_angle`，也没有进 `unknowns` —— **歧义没有被显式承认**。
+- 中点 M 有点、有双刻度，但模型把对角线合成单条 `AC`，不拆 `AM`/`MC`，等长约束在结构上就无法表达。
+
+**新增结论（仅这两张样本可支持）**
+
+1. 手绘风的**点/线/标记识别可用**；断点在 **mark → constraint 的展开规则**：`right_angle` 只给 perpendicular，`angle` 标记不产出约束，`equal_length` 单 subject 时产出无效约束。
+2. **“模型隐含切分点”与 IR 线段粒度不一致**是主要结构性失败：`AH`/`HB`、`AM`/`MC` 被标记引用，但 IR 只有整段线。要么在归一化时按共线点补拆线段，要么把这类约束降级为 unknown，不能留 `references` fail。
+3. **退化约束必须拒绝**：`equal_length(AC,AC)` 现在会让 `validation.ok` 变好，直接污染复测门槛。建议加 `degenerate_constraint_subjects`（fail），并把单 subject 的 equal_length/parallel 等视为 unknown。
+4. **手绘坐标噪声与现有容差不匹配**：1% 长度、0.1% 垂直阈值是按印刷图定的；这两张样本分别是 11.9% 与 1.3–2.5%。在决定“放宽阈值 / 标记为主坐标作辅”之前，不应调参——先把失败口径记录在案。
+5. **unknown 层未覆盖真实歧义**：两图 `ir.unknowns` 都是 0，但 h2 的角度归属两次不同且都错，说明“模型自己不确定”没有回流到 unknowns；unknown 召回目前接近 0。
 
 ### 4.1 对 M2 的直接输入（按优先级）
 
@@ -167,8 +210,11 @@ overlay 复核（2× 放大叠加图，VLM 判读 + V3 单点 4× 复核）：8 
 | P0  | 新增校验规则：`duplicate_junction_point`（坐标重复）、`duplicate_wire`（端点对重复）、`dangling_wire_end`（前两者 fail，后者 unknown） | 现有 `duplicate_*_id` 只查 id，不查坐标 |
 | P1  | 约束词汇补 `equal_angle`（不带数值）；`angle_value.subjects` 校验拒绝 point 作 subject                                                 | t1 丢失 2 条条件；t2 出现 `["D","E"]`   |
 | P1  | 采样固定（temperature/seed）或 2 次采样投票，再谈 <1% 对账阈值                                                                         | t1 Δy 0.09                              |
+| P1  | 拒绝退化 / 未解析约束：`equal_length(AC,AC)` 当前静默通过；单 subject 标记不得转成约束                                                 | h1 run2 fail 9→7、h2 `ok=true`          |
+| P1  | 标记 subjects 按“共线拆分点”归一化（`AH`/`HB` → `AB`），或显式降级 unknown，禁止 `references` fail                                     | h1 3×references fail                    |
 | P2  | >3 MP 图先降采样再送 VLM（52.8 s/图）；M2 只对检测到的区域二次裁剪                                                                     | 成本 O(区域数)                          |
 | P2  | 题面文字中的条件（∠D=∠E、DN=CN）需要单独的 `problem_text` 证据通道，与图示证据分离                                                     | t2 只有 unknown                         |
+| P2  | 手绘输入需要独立容差策略（或“标记存在为主、坐标一致性为 warning”），不要直接复用印刷图阈值                                             | h1 长度误差 11.9% / 垂直 2.5%           |
 
 ### 4.2 复测门槛（建议写进 M2 验收）
 
@@ -206,17 +252,23 @@ overlay 复核（2× 放大叠加图，VLM 判读 + V3 单点 4× 复核）：8 
 ```powershell
 # 1) 独立进程跑图（不受长驻 MCP 进程版本影响）
 node .pueblo/diagram-read/_s0_harness.mjs tests/fixtures/diagrams/t3.jpg circuit
+node .pueblo/diagram-read/_s0_harness.mjs tests/fixtures/diagrams/h1-hand-right-triangle.png geometry
+node .pueblo/diagram-read/_s0_harness.mjs tests/fixtures/diagrams/h2-hand-parallelogram.png geometry
 # 2) 确定性统计（无网络）
 node .pueblo/diagram-read/_s0_analyze.mjs
-# 3) S1 回放：同一份 S0 输出过新归一化，无网络
+# 3) 手绘样本 strict 召回（读最近 2 次 IR sidecar + 同名 .expected.json）
+node .pueblo/diagram-read/_g_eval_hand_samples.mjs
+# 4) S1 回放：同一份 S0 输出过新归一化，无网络
 node .pueblo/diagram-read/_s1_replay.mjs
-# 4) 单测（82 tests / 4 files）
+# 5) 单测（88 tests / 4 files）
 node node_modules/vitest/vitest.mjs run tests/unit/diagram-read-ir.test.ts tests/unit/diagram-read-validate.test.ts tests/unit/diagram-read-bridge.test.ts tests/unit/diagram-read-providers.test.ts
 ```
 
+手绘样本生成脚本 `.pueblo/diagram-read/_m1_make_hand_samples.mjs`（依赖 `sharp`，已 gitignore）：抖动单线 + 纸纹 + 轻微旋转，固定随机种子，图上的标记就是 GT 里写的那几处；它**不是**真实手写拍照，不能替代真实试卷照片。
+
 限制：
 
-- GT 非人工标注，且与阅读器同源；已实测出现一次漏报（V3）。
-- 电路样本 1 张，几何样本 2 张，均无手绘草图样本。
-- 坐标抖动无法区分“模型采样”与“上一轮代码改动”，因为旧进程加载的模块早于改动。
+- GT 非人工标注，且与阅读器同源；已实测出现一次漏报（V3）。`h1`/`h2` 的 GT 是人工按可见标记标注，但图本身是合成的，难度低于真实手写。
+- 电路样本 1 张；几何样本 2 张印刷 + 2 张合成手绘；**真实手绘拍照样本 0 张**。
+- 坐标抖动无法区分“模型采样”与“上一轮代码改动”，因为旧进程加载的模块早于改动；“回放脚本”见 §4.3。
 - 本文件不包含任何代码修改。

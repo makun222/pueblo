@@ -1,0 +1,53 @@
+{
+  "fixture": "h2-hand-parallelogram.png",
+  "kind": "geometry",
+  "synthetic": true,
+  "style": "generated hand-drawn style: jittered single strokes, paper grain, slight rotation",
+  "figure": "parallelogram ABCD (AB ∥ DC, AD ∥ BC), diagonal AC split at its midpoint M (dot, single ticks on AM and MC), angle arcs labelled 1 (∠BAC) and 2 (∠ACD); one arrow on AB and DC, two arrows on AD and BC",
+  "expected": [
+    {
+      "id": "E1",
+      "type": "parallel",
+      "subjects": [
+        ["A", "B"],
+        ["D", "C"]
+      ],
+      "why": "matching single arrows on AB and DC"
+    },
+    {
+      "id": "E2",
+      "type": "parallel",
+      "subjects": [
+        ["A", "D"],
+        ["B", "C"]
+      ],
+      "why": "matching double arrows on AD and BC"
+    },
+    {
+      "id": "E3",
+      "type": "equal_length",
+      "subjects": [
+        ["A", "M"],
+        ["M", "C"]
+      ],
+      "why": "matching single ticks on AM and MC, midpoint dot at M"
+    },
+    {
+      "id": "E4",
+      "type": "equal_angle",
+      "subjects": [
+        ["A", "B"],
+        ["A", "C"],
+        ["C", "A"],
+        ["C", "D"]
+      ],
+      "why": "arcs labelled 1 at ∠BAC and 2 at ∠ACD (alternate interior angles)"
+    }
+  ],
+  "markInventory": {
+    "parallel_arrows": { "AB/DC": 1, "AD/BC": 2 },
+    "equal_length_ticks": { "families": 1, "strokesPerMark": { "AM/MC": 1 } },
+    "angle_arcs": 2
+  },
+  "expectedUnknowns": []
+}

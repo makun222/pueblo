@@ -1,0 +1,85 @@
+{
+  "fixture": "h1-hand-right-triangle.png",
+  "kind": "geometry",
+  "synthetic": true,
+  "style": "generated hand-drawn style: jittered single strokes, paper grain, slight rotation",
+  "figure": "isosceles right triangle ABC with ∠C=90°, altitude CH to hypotenuse AB, H shown as a dot; double tick on CA and CB, single tick on AH and HB; right-angle squares at C and H",
+  "expected": [
+    {
+      "id": "E1",
+      "type": "perpendicular",
+      "subjects": [
+        ["C", "A"],
+        ["C", "B"]
+      ],
+      "why": "right-angle square at C between CA and CB"
+    },
+    {
+      "id": "E2",
+      "type": "angle_value",
+      "subjects": [
+        ["C", "A"],
+        ["C", "B"]
+      ],
+      "value": 90,
+      "why": "same right-angle square at C"
+    },
+    {
+      "id": "E3",
+      "type": "equal_length",
+      "subjects": [
+        ["C", "A"],
+        ["C", "B"]
+      ],
+      "why": "matching double ticks on CA and CB"
+    },
+    {
+      "id": "E4",
+      "type": "perpendicular",
+      "subjects": [
+        ["C", "H"],
+        ["A", "B"]
+      ],
+      "why": "right-angle square at H between HC and HB"
+    },
+    {
+      "id": "E5",
+      "type": "equal_length",
+      "subjects": [
+        ["A", "H"],
+        ["H", "B"]
+      ],
+      "why": "matching single ticks on AH and HB"
+    },
+    {
+      "id": "E6",
+      "type": "angle_value",
+      "subjects": [
+        ["H", "C"],
+        ["H", "B"]
+      ],
+      "alternatives": [
+        [
+          ["H", "C"],
+          ["H", "A"]
+        ]
+      ],
+      "value": 90,
+      "why": "right-angle square at H; either ray of AB is geometrically equivalent"
+    },
+    {
+      "id": "E7",
+      "type": "point_on_segment",
+      "subjects": [["H"], ["A", "B"]],
+      "why": "H is drawn on hypotenuse AB"
+    }
+  ],
+  "markInventory": {
+    "right_angle": 2,
+    "equal_length_ticks": {
+      "families": 2,
+      "strokesPerMark": { "CA/CB": 2, "AH/HB": 1 }
+    }
+  },
+  "expectedUnknowns": []
+}
