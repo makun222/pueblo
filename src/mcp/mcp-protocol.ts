@@ -4,10 +4,8 @@
 
 import type {
   McpToolDefinition,
-  McpToolArgs,
   McpToolResult,
-  McpToolContent,
-} from './mcp-types';
+  McpToolContent } from './mcp-types';
 
 // ─── JSON-RPC Message Shapes ─────────────────────────────────────────────
 

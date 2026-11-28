@@ -27,7 +27,7 @@ import type {
 } from '../shared/ipc-contract';
 import type { InstantNoteDraft, InstantNoteRecord } from '../shared/instant-notes';
 import type { AgentProfileTemplate, AgentSessionSummary, InputAttachmentManifest, IpcInputEnvelope, MemoryRecord, Session } from '../../shared/schema';
-import type { McpConnectionState, McpServerConfig } from '../../mcp/mcp-types';
+import type { McpConnectionSummary, McpCredentialSaveResult, McpServerConfig } from '../../mcp/mcp-types';
 
 const MENU_ACTION_CHANNEL = 'desktop-menu-action';
 const TOOL_APPROVAL_CHANNEL = 'tool-approval-state';
@@ -143,29 +143,39 @@ contextBridge.exposeInMainWorld('electronAPI', {
   mcpAddServer: (config: McpServerConfig): Promise<McpServerConfig> =>
     ipcRenderer.invoke('mcp:add-server', config),
 
-  mcpRemoveServer: (serverName: string): Promise<void> =>
-    ipcRenderer.invoke('mcp:remove-server', serverName),
+  mcpRemoveServer: (serverId: string): Promise<void> =>
+    ipcRenderer.invoke('mcp:remove-server', serverId),
 
   mcpUpdateServer: (config: McpServerConfig): Promise<McpServerConfig> =>
     ipcRenderer.invoke('mcp:update-server', config),
 
-  mcpRestartServer: (serverName: string): Promise<void> =>
-    ipcRenderer.invoke('mcp:restart-server', serverName),
+  mcpRestartServer: (serverId: string): Promise<void> =>
+    ipcRenderer.invoke('mcp:restart-server', serverId),
 
   mcpTestConnection: (config: McpServerConfig): Promise<{ success: boolean; toolCount: number; error?: string }> =>
     ipcRenderer.invoke('mcp:test-connection', config),
 
-  mcpGetConnectionStates: (): Promise<McpConnectionState[]> =>
+  mcpGetConnectionStates: (): Promise<McpConnectionSummary[]> =>
     ipcRenderer.invoke('mcp:get-connection-states'),
 
   mcpListCredentials: (): Promise<string[]> =>
     ipcRenderer.invoke('mcp:list-credentials'),
 
-  mcpSaveCredential: (key: string, value: string): Promise<void> =>
-    ipcRenderer.invoke('mcp:save-credential', key, value),
+  mcpSaveCredential: (serverId: string, value: string): Promise<McpCredentialSaveResult> =>
+    ipcRenderer.invoke('mcp:save-credential', serverId, value),
 
-  mcpDeleteCredential: (key: string): Promise<void> =>
-    ipcRenderer.invoke('mcp:delete-credential', key),
+  mcpDeleteCredential: (serverId: string): Promise<McpCredentialSaveResult> =>
+    ipcRenderer.invoke('mcp:delete-credential', serverId),
+
+  onMcpServerListChanged: (callback: (servers: McpServerConfig[]) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, servers: McpServerConfig[]): void => {
+      callback(servers);
+    };
+    ipcRenderer.on('mcp:server-list-changed', listener);
+    return () => {
+      ipcRenderer.removeListener('mcp:server-list-changed', listener);
+    };
+  },
 });
 
 function isTabSubmitRequest(value: IpcInputEnvelope | DesktopTabSubmitRequest): value is DesktopTabSubmitRequest {

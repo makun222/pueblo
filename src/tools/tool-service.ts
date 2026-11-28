@@ -5,16 +5,17 @@ import { createGlobTool, type ToolExecutionResult } from './glob-tool';
 import { createGrepTool } from './grep-tool';
 import { createReadTool } from './read-tool';
 import { createShellExecTool } from './shell-exec-tool';
-import { createWriteTool, type WriteToolRequest } from './write-tool';
-import { createUndoEditTool, type UndoEditToolRequest } from './undo-edit-tool';
+import { createWriteTool } from './write-tool';
+import { createUndoEditTool } from './undo-edit-tool';
 import { MemoRecallTool, type MemoRecallRequest } from './memo-recall-tool';
 import type { McpClientManager } from '../mcp/mcp-client';
-import type { MemoryQueries } from '../memory/memory-queries';
 import {
   getToolExecutionPolicy,
   providerEditToolInputSchema,
   providerExecToolInputSchema,
+  providerFetchToolInputSchema,
   providerGlobToolInputSchema,
+  providerSearchToolInputSchema,
   providerGrepToolInputSchema,
   providerReadToolInputSchema,
   providerShellExecToolInputSchema,
@@ -22,9 +23,11 @@ import {
   parseProviderToolArgs,
   type ProviderEditToolArgs,
   type ProviderExecToolArgs,
+  type ProviderFetchToolArgs,
   type ProviderGlobToolArgs,
   type ProviderGrepToolArgs,
   type ProviderReadToolArgs,
+  type ProviderSearchToolArgs,
   type ProviderShellExecToolArgs,
   type ProviderToolCall,
   type ProviderToolDefinition,
@@ -32,11 +35,11 @@ import {
   type ProviderWriteToolArgs,
   type ProviderUndoEditToolArgs,
   type ProviderMemoRecallToolArgs,
-  providerUndoEditToolArgsSchema,
   providerUndoEditToolInputSchema,
   providerMemoRecallToolInputSchema,
-  ToolExecutionPolicy,
-} from '../providers/provider-adapter';
+  ToolExecutionPolicy } from '../providers/provider-adapter';
+import type { DeepSeekToolsClient } from '../providers/deepseek-tools-client';
+import { runDeepSeekFetch, runDeepSeekSearch } from './deepseek-web-tools';
 import { throwIfTaskCancelled } from '../shared/task-cancellation';
 
 /**
@@ -68,6 +71,11 @@ export interface ToolServiceDependencies {
   readonly memoRecallTool?: MemoRecallTool;
   readonly mcpClientManager?: McpClientManager;
   readonly customToolProviders?: readonly CustomToolProvider[];
+  /**
+   * DeepSeek 网页搜索/抓取客户端。未配置 API Key 时为 undefined，
+   * 此时 search / fetch 两个工具既不注册也不可执行。
+   */
+  readonly deepSeekToolsClient?: DeepSeekToolsClient;
 }
 
 export interface ExecuteToolInput {
@@ -120,6 +128,14 @@ export type ExecuteToolRequest =
   | (ExecuteToolInput & {
       readonly toolName: 'memo_recall';
       readonly args: ProviderMemoRecallToolArgs;
+    })
+  | (ExecuteToolInput & {
+      readonly toolName: 'search';
+      readonly args: ProviderSearchToolArgs;
+    })
+  | (ExecuteToolInput & {
+      readonly toolName: 'fetch';
+      readonly args: ProviderFetchToolArgs;
     });
 
 export class ToolService {
@@ -133,11 +149,13 @@ export class ToolService {
   private readonly undoEditTool = createUndoEditTool();
   private readonly memoRecallTool?: MemoRecallTool;
   private readonly mcpClientManager?: McpClientManager;
+  private readonly deepSeekToolsClient?: DeepSeekToolsClient;
   private customToolProviders: CustomToolProvider[] = [];
 
   constructor(private readonly dependencies: ToolServiceDependencies) {
     this.memoRecallTool = dependencies.memoRecallTool;
     this.mcpClientManager = dependencies.mcpClientManager;
+    this.deepSeekToolsClient = dependencies.deepSeekToolsClient;
     if (dependencies.customToolProviders) {
       this.customToolProviders = [...dependencies.customToolProviders];
     }
@@ -178,6 +196,11 @@ export class ToolService {
 
   describeTools(): ProviderToolDefinition[] {
     const taskRootExplanation = 'The task root is the task target directory when one is set; otherwise it is the workspace root.';
+    // Single source of truth for the edit/write decision rule. It is injected into
+    // both descriptions so the two tools can never drift out of sync again.
+    const fileMutationDecisionRule =
+      'Decision rule: to create a new file, fully rewrite a file, or emit a generated artifact, call write once (no prior read, no oldText matching). ' +
+      'For a targeted change to an existing file, read it first and call edit with the exact current block.';
 
     const tools: ProviderToolDefinition[] = [
       {
@@ -212,13 +235,13 @@ export class ToolService {
       },
       {
         name: 'edit',
-        description: `Edit a text file within the current task root by replacing one exact text match, optionally constrained to a line range. Use edit only to modify an existing file in place. To create a new file or overwrite a file's entire contents, use write. ${taskRootExplanation} Requires user approval before execution.`,
+        description: `Edit a text file within the current task root by replacing one exact block of text. Read the file first and pass an oldText that appears exactly once; if it matches several times, add surrounding unique lines or narrow the search with startLine/endLine. Empty oldText is only accepted without a line range, where it overwrites the whole file (creating it if absent) — but write is the expected path for whole-file intent. ${fileMutationDecisionRule} ${taskRootExplanation} Requires user approval before execution.`,
         inputSchema: providerEditToolInputSchema,
         executionPolicy: getToolExecutionPolicy('edit'),
       },
       {
         name: 'write',
-        description: `Writes content to a file within the current task root, creating or overwriting it. This replaces the file's entire contents. Use write to create a new file or overwrite an existing file; use edit for targeted in-place changes. ${taskRootExplanation} Requires user approval before execution.`,
+        description: `Writes content to a file within the current task root, creating or overwriting it. This replaces the file's entire contents in one call and needs no oldText matching; read an existing file first only when you need to preserve content you have not seen. ${fileMutationDecisionRule} ${taskRootExplanation} Requires user approval before execution.`,
         inputSchema: providerWriteToolInputSchema,
         executionPolicy: getToolExecutionPolicy('write'),
       },
@@ -240,6 +263,29 @@ export class ToolService {
         executionPolicy: getToolExecutionPolicy('memo_recall'),
       },
     ];
+
+    // DeepSeek 网页搜索/抓取：仅在配置了 API Key（注入 client）时注册，
+    // 避免把永远失败的工具暴露给模型。
+    if (this.deepSeekToolsClient?.isConfigured()) {
+      tools.push(
+        {
+          name: 'search',
+          description:
+            'Search the live web via DeepSeek and return ranked results with title, URL, snippet, summary and optional full page content. ' +
+            'Use localized, up-to-date information instead of guessing. Read-only external lookup.',
+          inputSchema: providerSearchToolInputSchema,
+          executionPolicy: getToolExecutionPolicy('search'),
+        },
+        {
+          name: 'fetch',
+          description:
+            'Fetch a web page URL via DeepSeek and convert it to plain text. ' +
+            'Use it when a search snippet is insufficient and the full page is needed. Read-only external lookup.',
+          inputSchema: providerFetchToolInputSchema,
+          executionPolicy: getToolExecutionPolicy('fetch'),
+        },
+      );
+    }
 
     // Merge MCP tools if mcpClientManager is available
     const mcpTools = this.mcpClientManager?.getAllTools() ?? [];
@@ -405,11 +451,12 @@ export class ToolService {
           throw new Error('MCP client manager not initialized. Cannot execute MCP tool.');
         }
         const rawResult = await this.mcpClientManager.executeTool(input.toolName, input.args as Record<string, unknown>);
+        const failed = isMcpToolError(rawResult);
         return {
           toolName: input.toolName,
-          status: 'succeeded',
-          output: [typeof rawResult === 'string' ? rawResult : JSON.stringify(rawResult)],
-          summary: `MCP tool executed: ${input.toolName}`,
+          status: failed ? 'failed' : 'succeeded',
+          output: [formatMcpToolResult(rawResult)],
+          summary: `MCP tool ${failed ? 'failed' : 'executed'}: ${input.toolName}`,
         };
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);
@@ -425,6 +472,10 @@ export class ToolService {
     const executionCwd = input.executionCwd ?? this.resolveDefaultExecutionCwd();
 
     switch (input.toolName) {
+      case 'search':
+        return this.runSearch(parseProviderToolArgs('search', input.args), input.signal);
+      case 'fetch':
+        return this.runFetch(parseProviderToolArgs('fetch', input.args), input.signal);
       case 'glob':
         return this.runGlob(parseProviderToolArgs('glob', input.args), executionCwd);
       case 'grep':
@@ -484,6 +535,44 @@ export class ToolService {
       output: [],
       summary: `Unknown tool: ${safeInput.toolName}`,
     };
+  }
+
+  private async runSearch(args: ProviderSearchToolArgs, signal?: AbortSignal): Promise<ToolExecutionResult> {
+    const client = this.deepSeekToolsClient;
+    if (!client?.isConfigured()) {
+      return {
+        toolName: 'search',
+        status: 'failed',
+        output: [],
+        summary: 'search unavailable: DeepSeek API key is not configured (deepSeekToolsClient missing)',
+      };
+    }
+    try {
+      const result = await runDeepSeekSearch(client, args, signal);
+      return { toolName: 'search', status: result.status, output: result.output, summary: result.summary };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return { toolName: 'search', status: 'failed', output: [message], summary: `Web search failed: ${message}` };
+    }
+  }
+
+  private async runFetch(args: ProviderFetchToolArgs, signal?: AbortSignal): Promise<ToolExecutionResult> {
+    const client = this.deepSeekToolsClient;
+    if (!client?.isConfigured()) {
+      return {
+        toolName: 'fetch',
+        status: 'failed',
+        output: [],
+        summary: 'fetch unavailable: DeepSeek API key is not configured (deepSeekToolsClient missing)',
+      };
+    }
+    try {
+      const result = await runDeepSeekFetch(client, args, signal);
+      return { toolName: 'fetch', status: result.status, output: result.output, summary: result.summary };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return { toolName: 'fetch', status: 'failed', output: [message], summary: `Web fetch failed: ${message}` };
+    }
   }
 
   private resolveDefaultExecutionCwd(): string {
@@ -568,4 +657,27 @@ export class ToolService {
         : `memo_recall returned ${response.hits.length} session summary(ies)`,
     };
   }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** MCP tool-level failure: HTTP/JSON-RPC OK but `result.isError === true`. */
+function isMcpToolError(result: unknown): boolean {
+  return isRecord(result) && result.isError === true;
+}
+
+/** Flatten `{ content: [{ type: 'text', text }] }` so the model sees the message, not JSON. */
+function formatMcpToolResult(result: unknown): string {
+  if (typeof result === 'string') return result;
+  if (isRecord(result) && Array.isArray(result.content)) {
+    const texts = result.content
+      .map((part) =>
+        isRecord(part) && part.type === 'text' && typeof part.text === 'string' ? part.text : null,
+      )
+      .filter((text): text is string => text !== null);
+    if (texts.length > 0) return texts.join('\n');
+  }
+  return JSON.stringify(result);
 }

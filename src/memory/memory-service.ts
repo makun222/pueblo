@@ -77,12 +77,6 @@ export interface SelectForContextResult {
   };
 }
 
-const DEFAULT_INJECTION_WEIGHT: Record<string, number> = {
-  recentConversation: 0,
-  sessionSummary: 0,
-  relevantResultItems: 0,
-};
-
 /** 按 injectionWeightThreshold 过滤候选记忆 */
 function filterByWeightThreshold(
   items: MemoryRecord[],

@@ -3,7 +3,13 @@
 // ---------------------------------------------------------------------------
 
 import { appLogger } from '../utils/logger.js';
-import type { McpServerConfig, McpConnectionState, McpToolDefinition } from './mcp-types';
+import type {
+  McpServerConfig,
+  McpConnectionState,
+  McpConnectionSummary,
+  McpCredentialSaveResult,
+  McpToolDefinition,
+} from './mcp-types';
 import { McpConnection } from './mcp-connection';
 import { loadConfig, upsertServerConfig, deleteServerConfig } from './mcp-config';
 import { getApiKey } from './mcp-credentials';
@@ -233,6 +239,88 @@ export class McpClientManager {
     }
     this.initialized = false;
     await this.initialize();
+  }
+
+  /** IPC-safe snapshot of every live connection. Never leaks process handles. */
+  getConnectionSummaries(): McpConnectionSummary[] {
+    return this.getAllStates().map((state) => ({
+      serverId: state.serverId,
+      status: state.status,
+      toolCount: state.tools.length,
+      lastError: state.lastError,
+    }));
+  }
+
+  /**
+   * Re-establish a single server connection from the **persisted** config.
+   *
+   * Why this lives here rather than in the IPC layer: `apiKeyName` injection
+   * happens inside `connectServer` (one-shot, read from the encrypted store at
+   * connect time). A credential written *after* a process spawned therefore has
+   * no effect until that process is respawned. Keeping the "credential → env →
+   * process" cycle in one owner is what makes "save key, then reconnect"
+   * reliable instead of a magic sequence the UI has to know about.
+   *
+   * Reading the config back from disk (instead of trusting an in-memory list)
+   * avoids depending on stale closures in the IPC wiring.
+   */
+  async reconnectServer(serverId: string): Promise<McpCredentialSaveResult> {
+    const { servers } = await loadConfig();
+    const config = servers.find((server) => server.id === serverId);
+
+    if (!config) {
+      return {
+        serverId,
+        reconnected: false,
+        apiKeyInjected: false,
+        apiKeyName: null,
+        status: 'not-found',
+        toolCount: 0,
+      };
+    }
+
+    const apiKeyName = config.apiKeyName ?? null;
+
+    // Tear down the old process first: `connectServer` short-circuits when a
+    // connection is already 'connected'.
+    await this.disconnectServer(config.id);
+
+    if (!config.enabled) {
+      return {
+        serverId,
+        reconnected: false,
+        apiKeyInjected: false,
+        apiKeyName,
+        status: 'disabled',
+        toolCount: 0,
+      };
+    }
+
+    // No declared env var name means nothing will ever be injected, so spawning
+    // a process would be pure churn. Report the misconfiguration instead.
+    if (!apiKeyName) {
+      return {
+        serverId,
+        reconnected: false,
+        apiKeyInjected: false,
+        apiKeyName: null,
+        status: 'no-api-key-name',
+        toolCount: 0,
+      };
+    }
+
+    const apiKeyInjected = (await getApiKey(config.id)) !== null;
+    const state = await this.connectServer(config);
+
+    return {
+      serverId,
+      reconnected: true,
+      apiKeyInjected,
+      apiKeyName,
+      status: state.status === 'connected' ? 'connected' : 'error',
+      toolCount: state.tools.length,
+      error: state.lastError ?? undefined,
+    };
   }
 
   /** Disconnect all and restart with the given server configs (bypasses config file) */

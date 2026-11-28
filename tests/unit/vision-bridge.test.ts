@@ -248,6 +248,7 @@ describe('deepseek-vision-bridge · describe_image success', () => {
     };
     expect(body.model).toBe(VISION_MODEL);
     expect(body.max_tokens).toBe(2048);
+    expect((body as { thinking?: unknown }).thinking).toEqual({ type: 'disabled' });
     const content = body.messages?.[0]?.content ?? [];
     expect(content[0]?.type).toBe('text');
     expect(content[0]?.text).toBe('What color is it?');
@@ -268,6 +269,24 @@ describe('deepseek-vision-bridge · describe_image success', () => {
     expect(body.max_tokens).toBe(DEFAULT_MAX_TOKENS);
     const textPart = body.messages?.[0]?.content?.[0];
     expect(textPart?.text).toBe(DEFAULT_PROMPT);
+  });
+
+  it('thinking: true enables reasoning and floors maxTokens at 16384', async () => {
+    const { server, lastRequestBody } = makeFixture();
+    const out = await server.handleMessage(
+      describeImageArgs({ filePath: inAllowedRoot('a.png'), thinking: true, maxTokens: 100 }),
+    );
+    const msg = parseResponse(out as string) as JsonRpcResponse;
+    expect(parseCallToolResult(msg.result).isError).toBe(false);
+
+    const body = lastRequestBody() as {
+      max_tokens?: number;
+      thinking?: { type?: string };
+      reasoning_effort?: string;
+    };
+    expect(body.thinking).toEqual({ type: 'enabled' });
+    expect(body.reasoning_effort).toBe('high');
+    expect(body.max_tokens).toBe(16384);
   });
 
   it('accepts uppercase extensions and maps them to the right mime', async () => {
@@ -338,13 +357,30 @@ describe('deepseek-vision-bridge · describe_image errors', () => {
     expect(text).toContain('rate limited');
   });
 
-  it('HTTP 200 without text content → isError', async () => {
+  it('HTTP 200 without text content → isError with diagnostics', async () => {
     const { server } = makeFixture({
       fetchImpl: (async () => okResponse({ choices: [] })) as HttpPostFn,
     });
     const msg = await server.handleMessage(describeImageArgs({ filePath: inAllowedRoot('a.png') }));
     const text = contentTextOf(parseResponse(msg as string) as JsonRpcResponse);
     expect(text).toContain('未找到文本内容');
+    expect(text).toContain('finish_reason=unknown');
+  });
+
+  it('thinking consumed the budget → error names finish_reason=length, never leaks reasoning', async () => {
+    const { server } = makeFixture({
+      fetchImpl: (async () =>
+        okResponse({
+          choices: [{ finish_reason: 'length', message: { content: '', reasoning_content: 'SECRET-CHAIN' } }],
+          usage: { completion_tokens: 4096, completion_tokens_details: { reasoning_tokens: 4090 } },
+        })) as HttpPostFn,
+    });
+    const msg = await server.handleMessage(describeImageArgs({ filePath: inAllowedRoot('a.png') }));
+    const text = contentTextOf(parseResponse(msg as string) as JsonRpcResponse);
+    expect(text).toContain('finish_reason=length');
+    expect(text).toContain('reasoning_tokens=4090');
+    expect(text).toContain('思考预算耗尽');
+    expect(text).not.toContain('SECRET-CHAIN');
   });
 
   it('invalid maxTokens → isError with range hint', async () => {

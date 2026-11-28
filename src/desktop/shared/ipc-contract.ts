@@ -16,8 +16,13 @@ import type {
   Session,
   WorkflowInstance,
 } from '../../shared/schema';
-import type { McpConnectionState, McpServerConfig } from '../../mcp/mcp-types';
-export type { McpConnectionState, McpServerConfig };
+import type {
+  McpConnectionState,
+  McpConnectionSummary,
+  McpCredentialSaveResult,
+  McpServerConfig,
+} from '../../mcp/mcp-types';
+export type { McpConnectionState, McpConnectionSummary, McpCredentialSaveResult, McpServerConfig };
 
 export interface DesktopSubmitResponse {
   readonly result: CommandResult<unknown>;
@@ -366,27 +371,43 @@ export interface DesktopBridge {
   /** Add a new MCP server. */
   mcpAddServer(config: McpServerConfig): Promise<McpServerConfig>;
 
-  /** Remove an MCP server by name. */
-  mcpRemoveServer(serverName: string): Promise<void>;
+  /** Remove an MCP server by stable id. */
+  mcpRemoveServer(serverId: string): Promise<void>;
 
-  /** Update an existing MCP server. */
+  /** Update an existing MCP server (matched by `config.id`). */
   mcpUpdateServer(config: McpServerConfig): Promise<McpServerConfig>;
 
-  /** Restart an MCP server by name. */
-  mcpRestartServer(serverName: string): Promise<void>;
+  /** Restart an MCP server by stable id. */
+  mcpRestartServer(serverId: string): Promise<void>;
 
   /** Test connection to an MCP server. */
   mcpTestConnection(config: McpServerConfig): Promise<{ success: boolean; toolCount: number; error?: string }>;
 
-  /** Get connection states for all MCP servers. */
-  mcpGetConnectionStates(): Promise<McpConnectionState[]>;
+  /**
+   * Snapshot of live connections. Cheap: reads in-memory state, spawns nothing.
+   * Prefer this over per-server `mcpTestConnection` for status display.
+   */
+  mcpGetConnectionStates(): Promise<McpConnectionSummary[]>;
 
-  /** List credential keys (server names that have stored API keys). */
+  /** List credential keys (server ids that have stored API keys). */
   mcpListCredentials(): Promise<string[]>;
 
-  /** Save a credential value. */
-  mcpSaveCredential(key: string, value: string): Promise<void>;
+  /**
+   * Subscribe to main-side MCP server list changes (add/update/remove/restart/
+   * credential save). Returns an unsubscribe function.
+   *
+   * Required for cross-window sync: the MCP Manager is both a sub-window and an
+   * embedded panel, so both instances are pushed the same authoritative list.
+   */
+  onMcpServerListChanged(listener: (servers: McpServerConfig[]) => void): () => void;
 
-  /** Delete a credential by key. */
-  mcpDeleteCredential(key: string): Promise<void>;
+  /**
+   * Save a credential for `serverId` and make it take effect by reconnecting.
+   * Resolves with the *effect* (was the key injected? did it connect?), never
+   * the secret.
+   */
+  mcpSaveCredential(serverId: string, value: string): Promise<McpCredentialSaveResult>;
+
+  /** Delete the credential for `serverId` and reconnect without it. */
+  mcpDeleteCredential(serverId: string): Promise<McpCredentialSaveResult>;
 }

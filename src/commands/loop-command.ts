@@ -2,7 +2,7 @@ import type { CommandHandler } from './dispatcher.js';
 import type { CommandResult } from '../shared/result.js';
 import { successResult, failureResult, createOutputBlock } from '../shared/result.js';
 import { LoopRunner } from '../agent/loop-runner.js';
-import type { LoopConfig, LoopResult, RunRoundFn, OnRoundProgress } from '../agent/loop-runner.js';
+import type { LoopConfig, RunRoundFn } from '../agent/loop-runner.js';
 import type { LoopJobManager as AgentLoopJobManager } from '../agent/loop-job-manager.js';
 import { AgentTaskRunner } from '../agent/task-runner.js';
 import type { RunAgentTaskInput } from '../agent/task-runner.js';

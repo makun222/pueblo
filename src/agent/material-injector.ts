@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
-import { MAX_VISION_IMAGE_BYTES, isImagePath, probeImageFileSync } from '../tools/image-format';
+import { isImagePath, probeImageFileSync } from '../tools/image-format';
 
 /**
  * Phase3：`<workspace>/materials` 目录扫描自动注入。

@@ -14,6 +14,8 @@ import {
   ProviderToolName,
   ProviderToolCall,
   type ProviderUsage,
+  type ToolExecutionPolicy,
+  getToolExecutionPolicy,
 } from '../providers/provider-adapter';
 import { ProviderError, ProviderInvalidToolArgumentsError, ProviderUnknownToolError } from '../providers/provider-errors';
 import { ProviderRegistry } from '../providers/provider-registry';
@@ -27,7 +29,6 @@ import {
   ExecuteTurnOutput as CamelExecuteTurnOutput,
 } from './camel/camel-types';
 import { appLogger } from '../utils/logger';
-import { amberLog } from '../utils/perf-logger';
 import { camelTrace, traceCamelTurnRequest, traceCamelTurnResponse } from './camel/camel-trace';
 import type { ToolExecutionResult } from '../tools/glob-tool';
 import type { TaskContext } from './task-context';
@@ -132,6 +133,8 @@ export function isNonDestructive(toolName: string, _toolParams: Record<string, u
         case 'shell_exec':
         case 'glob':
         case 'grep':
+        case 'search':
+        case 'fetch':
             return true;
         default:
             return false;
@@ -1298,6 +1301,22 @@ export class AgentTaskRunner {
     });
   }
 
+  /**
+   * Resolve a tool's execution policy through the injected tool service when it
+   * implements the lookup, falling back to the static table. The fallback keeps
+   * lightweight/in-memory tool-service doubles working while preserving custom
+   * provider policies whenever the real service is present.
+   */
+  private resolveToolExecutionPolicy(toolName: string): ToolExecutionPolicy {
+    const service = this.toolService as
+      | { getToolPolicy?: (name: string) => ToolExecutionPolicy }
+      | undefined;
+    if (typeof service?.getToolPolicy === 'function') {
+      return service.getToolPolicy(toolName);
+    }
+    return getToolExecutionPolicy(toolName);
+  }
+
   private async resolveToolApprovalDecisions(
     taskId: string,
     toolCalls: readonly ProviderToolCall[],
@@ -1313,7 +1332,7 @@ export class AgentTaskRunner {
         approvalCacheKey: createApprovalCacheKey(toolCall),
       }))
       .filter(({ toolCall, approvalCacheKey }) => (
-        toolService.getToolPolicy(toolCall.toolName) === 'approval-required'
+        this.resolveToolExecutionPolicy(toolCall.toolName) === 'approval-required'
         && requiresInteractiveApproval(toolCall)
         && (!approvalCacheKey || !this.approvalCache.has(approvalCacheKey))
       ))
@@ -1481,7 +1500,7 @@ export class AgentTaskRunner {
       }
     } else {
       // Case 2: No pre-resolved decision - determine if approval is needed now
-      if (this.toolService.getToolPolicy(args.result.toolName) === 'approval-required' && requiresInteractiveApproval(args.result)) {
+      if (this.resolveToolExecutionPolicy(args.result.toolName) === 'approval-required' && requiresInteractiveApproval(args.result)) {
         // Tool requires approval - check cache first
         if (approvalCacheKey && this.approvalCache.has(approvalCacheKey)) {
           // Cached approval from previous allow-all - proceed to execute
@@ -1638,6 +1657,24 @@ export class AgentTaskRunner {
           executionCwd: args.executionCwd,
           signal: args.signal,
         });
+      case 'search':
+        return this.toolService.execute({
+          taskId: args.taskId,
+          toolName: 'search',
+          args: args.result.args,
+          inputSummary: args.inputSummary,
+          executionCwd: args.executionCwd,
+          signal: args.signal,
+        });
+      case 'fetch':
+        return this.toolService.execute({
+          taskId: args.taskId,
+          toolName: 'fetch',
+          args: args.result.args,
+          inputSummary: args.inputSummary,
+          executionCwd: args.executionCwd,
+          signal: args.signal,
+        });
       case 'memo_recall':
         return this.toolService.execute({
           taskId: args.taskId,
@@ -1706,6 +1743,18 @@ export class AgentTaskRunner {
           args: result.args,
         };
       case 'undo_edit':
+        return {
+          toolCallId: result.toolCallId,
+          toolName: result.toolName,
+          args: result.args,
+        };
+      case 'search':
+        return {
+          toolCallId: result.toolCallId,
+          toolName: result.toolName,
+          args: result.args,
+        };
+      case 'fetch':
         return {
           toolCallId: result.toolCallId,
           toolName: result.toolName,
@@ -2043,6 +2092,10 @@ function normalizeToolCallIntent(toolCall: ProviderToolCall): { toolName: string
       };
     case 'glob':
       return { toolName: toolCall.toolName, key: normalizeReferenceToken(toolCall.args.pattern) };
+    case 'search':
+      return { toolName: toolCall.toolName, key: normalizeReferenceToken(toolCall.args.query) };
+    case 'fetch':
+      return { toolName: toolCall.toolName, key: normalizeReferenceToken(toolCall.args.url) };
     case 'exec':
     case 'shell_exec': {
       const firstToken = splitExecCommand(toolCall.args.command)[0] ?? '';
@@ -2425,6 +2478,10 @@ function extractReferenceKeys(toolCall: ProviderToolCall): string[] {
     case 'grep':
     case 'glob':
       return [normalizeReferenceToken(toolCall.args.pattern)];
+    case 'search':
+      return [normalizeReferenceToken(toolCall.args.query)];
+    case 'fetch':
+      return [normalizeReferenceToken(toolCall.args.url)];
     case 'exec':
     case 'shell_exec':
       return [normalizeReferenceToken(splitExecCommand(toolCall.args.command)[0] ?? '')];
@@ -2439,7 +2496,7 @@ function normalizeReferenceToken(value: string): string {
 
 function matchesBoostKeys(
   parsed: { status: string; summary: string; output: string[] },
-  message: ProviderMessage,
+  _message: ProviderMessage,
   boostKeys: Set<string>,
 ): boolean {
   if (boostKeys.size === 0) {
@@ -2551,6 +2608,10 @@ function buildTierCHint(toolName: string | undefined): string | undefined {
       return '再次调用 grep 并附带更窄的 include 可拿到完整命中';
     case 'glob':
       return '再次调用 glob 可拿到完整路径列表';
+    case 'search':
+      return '换更精确的关键词再次调用 search，或先用 fetch 读取具体结果页';
+    case 'fetch':
+      return '换用搜索结果中的其他 url，或改用 search 获取更多候选页';
     case 'exec':
     case 'shell_exec':
       return '再次调用 exec/shell_exec 可拿到完整命令输出';
@@ -2658,6 +2719,14 @@ function formatProgressToolCall(toolCall: ProviderToolCall): string {
     case 'undo_edit': {
       const path = 'path' in toolCall.args ? String(toolCall.args.path) : 'undo edit';
       return `${toolCall.toolName} ${truncateProgressMessage(path)}`;
+    }
+    case 'search': {
+      const query = 'query' in toolCall.args ? String(toolCall.args.query) : 'web search';
+      return `${toolCall.toolName} ${truncateProgressMessage(query)}`;
+    }
+    case 'fetch': {
+      const url = 'url' in toolCall.args ? String(toolCall.args.url) : 'web fetch';
+      return `${toolCall.toolName} ${truncateProgressMessage(url)}`;
     }
     case 'memo_recall': {
       const keyword = 'keyword' in toolCall.args ? String(toolCall.args.keyword) : 'memo recall';

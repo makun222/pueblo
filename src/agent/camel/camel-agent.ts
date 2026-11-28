@@ -16,7 +16,6 @@ import type {
 } from './camel-types';
 import type { ToolDenialRecord } from '../task-runner.js';
 import { CamelContext } from './camel-context';
-import { amberLog } from '../../utils/perf-logger.js';
 import { camelTrace } from './camel-trace.js';
 
 /** 回合执行结果（内部中间类型） */

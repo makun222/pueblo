@@ -6,9 +6,9 @@
  */
 
 import { CamelAgent } from '../camel/camel-agent';
-import type { CamelAgentInput, ExecuteTurnFn, CamelReport } from '../camel/camel-types';
+import type { CamelAgentInput, CamelReport } from '../camel/camel-types';
 import type { ToolDenialRecord } from '../task-runner.js';
-import type { SubAgentTask, SubAgentStatus, SubAgentToolDeps } from './subagent-types';
+import type { SubAgentTask, SubAgentToolDeps } from './subagent-types';
 
 /** D4：把一组工具拒绝记录汇总为一行人类可读警告（供 check_subagent 展示）。 */
 /**

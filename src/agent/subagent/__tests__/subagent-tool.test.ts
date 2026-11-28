@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { createSubAgentTool } from '../subagent-tool';
 import type { SubAgentService } from '../subagent-service';
-import type { SubAgentTask, SubAgentStatus } from '../subagent-types';
+import type { SubAgentTask } from '../subagent-types';
 
 // ---------------------------------------------------------------------------
 // Mock SubAgentService

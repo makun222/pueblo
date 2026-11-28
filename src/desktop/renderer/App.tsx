@@ -22,7 +22,8 @@ import type {
   DesktopToolApprovalBatch,
   DesktopToolApprovalState,
   McpServerConfig,
-  McpConnectionState,
+  McpConnectionSummary,
+  McpCredentialSaveResult,
 } from '../shared/ipc-contract';
 import { isTaskCancellationError } from '../../shared/task-cancellation.js';
 import './styles.css';
@@ -214,10 +215,18 @@ declare global {
       mcpListServers: () => Promise<McpServerConfig[]>;
       mcpAddServer: (config: McpServerConfig) => Promise<McpServerConfig>;
       mcpUpdateServer: (config: McpServerConfig) => Promise<McpServerConfig>;
-      mcpRemoveServer: (serverName: string) => Promise<void>;
-      mcpRestartServer: (serverName: string) => Promise<void>;
+      mcpRemoveServer: (serverId: string) => Promise<void>;
+      mcpRestartServer: (serverId: string) => Promise<void>;
       mcpTestConnection: (config: McpServerConfig) => Promise<{ success: boolean; toolCount: number; error?: string }>;
-      mcpGetConnectionStates: () => Promise<McpConnectionState[]>;
+      mcpGetConnectionStates: () => Promise<McpConnectionSummary[]>;
+      mcpListCredentials: () => Promise<string[]>;
+      mcpSaveCredential: (serverId: string, value: string) => Promise<McpCredentialSaveResult>;
+      mcpDeleteCredential: (serverId: string) => Promise<McpCredentialSaveResult>;
+      /**
+       * Main -> renderer broadcast after every MCP server mutation. The embedded
+       * `McpManager` panel subscribes to it; App itself holds no server list.
+       */
+      onMcpServerListChanged: (listener: (servers: McpServerConfig[]) => void) => () => void;
     };
   }
 }
@@ -456,7 +465,7 @@ export function App() {
       })
       : () => {};
     if (!window.electronAPI.onTabOutput) {
-      window.electronAPI.onOutput((event, data) => handleOutput(data));
+      window.electronAPI.onOutput((_event, data) => handleOutput(data));
     }
     const disposeTabsChanged = window.electronAPI.onDesktopTabsChanged?.(setDesktopTabs) ?? (() => {});
 
@@ -2537,14 +2546,6 @@ function formatCompactContextMode(value: boolean): string {
   return value ? 'active' : 'inactive';
 }
 
-function formatWorkspaceLabel(value: string | null | undefined): string {
-  if (!value) {
-    return 'Not set';
-  }
-
-  return value.length <= 40 ? value : `...${value.slice(-37)}`;
-}
-
 function formatThinkingDuration(startedAtMs: number, endedAtMs: number): string {
   const elapsedMs = Math.max(endedAtMs - startedAtMs, 0);
   const elapsedSeconds = elapsedMs / 1000;
@@ -3489,18 +3490,6 @@ function getToolApprovalDisplayLabel(targetLabel: string): string {
   return segments.at(-1) ?? trimmed;
 }
 
-function getToolApprovalDisplaySummary(summary: string, targetLabel: string, displayTargetLabel: string): string {
-  if (isToolApprovalFileTarget(targetLabel)) {
-    return '';
-  }
-
-  if (!summary.includes(targetLabel) || displayTargetLabel === targetLabel) {
-    return summary;
-  }
-
-  return summary.replaceAll(targetLabel, displayTargetLabel);
-}
-
 function truncateToolApprovalText(value: string, maxChars: number): string {
   const normalized = value.trim();
   if (normalized.length <= maxChars) {
@@ -3508,19 +3497,6 @@ function truncateToolApprovalText(value: string, maxChars: number): string {
   }
 
   return `${normalized.slice(0, Math.max(0, maxChars - 2)).trimEnd()}..`;
-}
-
-function isToolApprovalFileTarget(targetLabel: string): boolean {
-  const trimmed = targetLabel.trim();
-  if (!trimmed) {
-    return false;
-  }
-
-  if (trimmed.includes('/') || trimmed.includes('\\')) {
-    return true;
-  }
-
-  return /\.[A-Za-z0-9_-]+$/.test(trimmed);
 }
 
 function findProviderProfile(profiles: ProviderProfile[], providerId: string | null): ProviderProfile | null {

@@ -5,6 +5,13 @@ import type { RendererFileChange } from '../shared/schema';
 import { inspectAttachmentAssetContent, maybeExportAttachmentAssetFromContent } from './attachment-asset-export';
 import { isAutoSaveEnabled } from '../shared/auto-save-state';
 import { SnapshotEngine } from '../shared/snapshot-engine';
+import {
+  describeEditTextMiss,
+  EDIT_WHOLE_FILE_HINT,
+  findEditTextMatches,
+  lineNumberAt,
+  type EditMatchTier,
+} from './edit-text-match';
 
 export interface EditToolRequest {
   readonly path: string;
@@ -59,6 +66,7 @@ interface PendingEditOutcome {
   readonly successSummary: string;
   readonly reviewDetail: string;
   readonly fileExistedBefore: boolean;
+  readonly isWholeFileOverwrite: boolean;
 }
 
 export function createEditTool(options: EditToolOptions = {}) {
@@ -137,10 +145,10 @@ export function buildEditApprovalPreview(request: EditToolRequest): EditApproval
 
     const preparedEdit = prepareEditRequest(request);
     const matchSummary = preparedEdit.matchCount === 1
-      ? 'Current file check: 1 exact match in scope'
+      ? `Current file check: 1 match in scope (${preparedEdit.matchTier}${preparedEdit.matchTier === 'exact' ? '' : ' — will be replaced after whitespace normalization'})`
       : preparedEdit.matchCount === 0
-        ? 'Current file check: no exact match in scope'
-        : `Current file check: ${preparedEdit.matchCount} exact matches in scope`;
+        ? `Current file check: no match in scope. ${preparedEdit.missDiagnostics ?? ''}`.trim()
+        : `Current file check: ${preparedEdit.matchCount} matches in scope (ambiguous)`;
 
     return {
       title: `Allow edit in ${preparedEdit.relativePath}?`,
@@ -186,6 +194,11 @@ interface PreparedEditRequest {
   readonly scope: EditScope;
   readonly scopedContent: string;
   readonly matchCount: number;
+  readonly matchTier: EditMatchTier | null;
+  readonly matchStartOffset: number | null;
+  readonly matchEndOffset: number | null;
+  readonly matchStarts: readonly number[];
+  readonly missDiagnostics: string | null;
 }
 
 interface ResolvedEditPath {
@@ -217,6 +230,15 @@ function prepareEditRequest(request: EditToolRequest): PreparedEditRequest {
     ? extractLines(normalizedContent, request.startLine, request.endLine)
     : normalizeLineEndings(request.oldText);
 
+  const matched = isLineMode ? null : findEditTextMatches(scopedContent, normalizedOldText);
+  const matchCount = isLineMode ? 1 : (matched?.matches.length ?? 0);
+  const matchStartOffset = isLineMode
+    ? 0
+    : matchCount === 1 ? matched!.matches[0].start : null;
+  const matchEndOffset = isLineMode
+    ? scopedContent.length
+    : matchCount === 1 ? matched!.matches[0].end : null;
+
   return {
     absolutePath,
     relativePath,
@@ -226,7 +248,20 @@ function prepareEditRequest(request: EditToolRequest): PreparedEditRequest {
     normalizedNewText,
     scope,
     scopedContent,
-    matchCount: isLineMode ? 1 : countOccurrences(scopedContent, normalizedOldText),
+    matchCount,
+    matchTier: isLineMode ? 'exact' : (matched?.tier ?? null),
+    matchStartOffset,
+    matchEndOffset,
+    matchStarts: isLineMode ? [0] : (matched?.matches.map((match) => match.start) ?? []),
+    missDiagnostics: matchCount === 0
+      ? describeEditTextMiss({
+        content: normalizedContent,
+        scopedContent,
+        scopeStartOffset: scope.startOffset,
+        scopeLabel: scope.label,
+        search: normalizedOldText,
+      })
+      : null,
   };
 }
 
@@ -276,14 +311,27 @@ function prepareTextEditOutcome(request: EditToolRequest): PendingEditOutcome {
   const preparedEdit = prepareEditRequest(request);
 
   if (preparedEdit.matchCount === 0) {
-    throw new Error(`Exact text to replace was not found in ${preparedEdit.relativePath}${preparedEdit.scope.label === 'file' ? '' : ` within ${preparedEdit.scope.label}`}`);
+    throw new Error(
+      `${preparedEdit.missDiagnostics
+        ?? `Exact text to replace was not found in ${preparedEdit.relativePath}${preparedEdit.scope.label === 'file' ? '' : ` within ${preparedEdit.scope.label}`}`} (${preparedEdit.relativePath})`,
+    );
   }
 
   if (preparedEdit.matchCount > 1) {
-    throw new Error(`Exact text to replace matched ${preparedEdit.matchCount} times in ${preparedEdit.relativePath}${preparedEdit.scope.label === 'file' ? '' : ` within ${preparedEdit.scope.label}`}; edit is ambiguous`);
+    const locations = preparedEdit.matchStarts
+      .slice(0, 3)
+      .map((offset) => lineNumberAt(preparedEdit.scopedContent, offset))
+      .join(', ');
+    throw new Error(`Text to replace matched ${preparedEdit.matchCount} times in ${preparedEdit.relativePath}${preparedEdit.scope.label === 'file' ? '' : ` within ${preparedEdit.scope.label}`} (scoped lines ${locations}${preparedEdit.matchCount > 3 ? ', ...' : ''}); edit is ambiguous. Add surrounding unique lines or pass startLine/endLine. ${EDIT_WHOLE_FILE_HINT}`);
   }
 
-  const nextScopedContent = preparedEdit.scopedContent.replace(preparedEdit.normalizedOldText, preparedEdit.normalizedNewText);
+  if (preparedEdit.matchStartOffset === null || preparedEdit.matchEndOffset === null) {
+    throw new Error(`Internal edit error: no resolved match range for ${preparedEdit.relativePath}`);
+  }
+
+  const nextScopedContent = preparedEdit.matchTier === 'exact'
+    ? preparedEdit.scopedContent.replace(preparedEdit.normalizedOldText, preparedEdit.normalizedNewText)
+    : `${preparedEdit.scopedContent.slice(0, preparedEdit.matchStartOffset)}${preparedEdit.normalizedNewText}${preparedEdit.scopedContent.slice(preparedEdit.matchEndOffset)}`;
   const nextNormalizedContent = `${preparedEdit.normalizedContent.slice(0, preparedEdit.scope.startOffset)}${nextScopedContent}${preparedEdit.normalizedContent.slice(preparedEdit.scope.endOffset)}`;
   const nextContent = restoreLineEndings(nextNormalizedContent, preparedEdit.preferredLineEnding);
 
@@ -302,7 +350,7 @@ function prepareTextEditOutcome(request: EditToolRequest): PendingEditOutcome {
       `oldTextChars: ${preparedEdit.normalizedOldText.length}`,
       `newTextChars: ${request.newText.length}`,
     ],
-    successSummary: `Edited ${preparedEdit.relativePath} by replacing one exact match${preparedEdit.scope.label === 'file' ? '' : ` within ${preparedEdit.scope.label}`}`,
+    successSummary: `Edited ${preparedEdit.relativePath} by replacing one ${preparedEdit.matchTier === 'exact' ? 'exact' : `whitespace-normalized (${preparedEdit.matchTier})`} match${preparedEdit.scope.label === 'file' ? '' : ` within ${preparedEdit.scope.label}`}`,
     reviewDetail: [
       `Path: ${preparedEdit.relativePath}`,
       `Scope: ${preparedEdit.scope.label}`,
@@ -314,6 +362,7 @@ function prepareTextEditOutcome(request: EditToolRequest): PendingEditOutcome {
       }),
     ].join('\n\n'),
     fileExistedBefore: true,
+    isWholeFileOverwrite: false,
   };
 }
 
@@ -326,6 +375,7 @@ function prepareCreateFileOutcome(request: EditToolRequest): PendingEditOutcome 
   let previousContent = '';
   let changeType: RendererFileChange['changeType'] = 'created';
   let successSummary = `Created ${relativePath}`;
+  let isWholeFileOverwrite = false;
 
   if (fileExists) {
     const stat = fs.statSync(absolutePath);
@@ -334,13 +384,16 @@ function prepareCreateFileOutcome(request: EditToolRequest): PendingEditOutcome 
     }
 
     previousContent = fs.readFileSync(absolutePath, 'utf8');
-    if (previousContent.length > 0) {
-      throw new Error(`File already exists: ${relativePath}. Use the write tool to overwrite the entire file, or call edit with a non-empty oldText to modify a specific portion.`);
-    }
-
     changeType = 'modified';
-    successSummary = `Initialized empty file ${relativePath}`;
+    if (previousContent.length > 0) {
+      isWholeFileOverwrite = true;
+      successSummary = `Overwrote ${relativePath} (whole file, ${previousContent.length} → ${request.newText.length} chars)`;
+    } else {
+      successSummary = `Initialized empty file ${relativePath}`;
+    }
   }
+
+  const scopeLabel = isWholeFileOverwrite ? 'whole file (overwrite)' : 'new file';
 
   return {
     workspaceRoot,
@@ -350,7 +403,7 @@ function prepareCreateFileOutcome(request: EditToolRequest): PendingEditOutcome 
     previousContent,
     nextContent: request.newText,
     changeType,
-    scopeLabel: 'new file',
+    scopeLabel,
     output: [
       `path: ${relativePath}`,
       'scope: new file',
@@ -369,6 +422,7 @@ function prepareCreateFileOutcome(request: EditToolRequest): PendingEditOutcome 
       }),
     ].join('\n\n'),
     fileExistedBefore: fileExists,
+    isWholeFileOverwrite,
   };
 }
 
@@ -517,12 +571,12 @@ function buildCreateFileApprovalPreview(request: EditToolRequest): EditApprovalP
 
   return {
     title: `Allow edit in ${relativePath}?`,
-    summary: buildEditPreviewSummary(relativePath, 'new file', request.oldText, request.newText),
+    summary: buildEditPreviewSummary(relativePath, fileCheckSummary.includes('not empty') ? 'whole file (overwrite)' : 'new file', request.oldText, request.newText),
     detail: [
       `Path: ${relativePath}`,
-      'Scope: new file',
+      `Scope: ${fileCheckSummary.includes('not empty') ? 'whole file (overwrite)' : 'new file'}`,
       fileCheckSummary,
-      formatDiffPreview('new file', request.oldText, request.newText, {
+      formatDiffPreview(fileCheckSummary.includes('not empty') ? 'whole file (overwrite)' : 'new file', request.oldText, request.newText, {
         oldPrefix: '-',
         newPrefix: '+',
         maxLinesPerSide: 10,
@@ -700,26 +754,6 @@ function extractLines(content: string, startLine?: number, endLine?: number): st
   return lines.slice(startIdx, endIdx).join('\n');
 }
 
-function countOccurrences(content: string, search: string): number {
-  if (search.length === 0) {
-    return 0;
-  }
-
-  let count = 0;
-  let startIndex = 0;
-
-  while (startIndex <= content.length) {
-    const matchIndex = content.indexOf(search, startIndex);
-    if (matchIndex === -1) {
-      return count;
-    }
-
-    count += 1;
-    startIndex = matchIndex + search.length;
-  }
-
-  return count;
-}
 
 function createRendererFileChange(input: {
   readonly absolutePath: string;

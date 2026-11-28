@@ -1082,6 +1082,18 @@ function parseDeepSeekToolCall(
         toolName: 'undo_edit' as const,
         args: parseProviderToolArgsOrThrow('deepseek', 'undo_edit', parsedArguments),
       };
+    case 'search':
+      return {
+        toolCallId,
+        toolName: 'search' as const,
+        args: parseProviderToolArgsOrThrow('deepseek', 'search', parsedArguments),
+      };
+    case 'fetch':
+      return {
+        toolCallId,
+        toolName: 'fetch' as const,
+        args: parseProviderToolArgsOrThrow('deepseek', 'fetch', parsedArguments),
+      };
     case 'memo_recall':
       return {
         toolCallId,

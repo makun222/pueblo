@@ -1,4 +1,3 @@
-import { existsSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 
 import { type ToolExecutionResult } from './glob-tool.js';

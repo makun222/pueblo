@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { Worker, type MessagePort } from 'node:worker_threads';
+import { Worker } from 'node:worker_threads';
 import type { AppConfig, PepeConfig } from '../shared/config';
 import type { BackgroundSummaryStatus } from '../shared/schema';
 import type { AgentInstanceService } from './agent-instance-service';
@@ -17,7 +17,6 @@ import type {
   PepeWorkerSessionSnapshot,
 } from './pepe-worker-protocol';
 import { toPepeResultItem } from './pepe-result-ranking';
-import { perfStart, perfEnd } from '../utils/perf-logger.js';
 
 interface PepeSessionMonitor {
   readonly sessionId: string;

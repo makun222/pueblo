@@ -10,7 +10,6 @@ import type { PromptService } from '../prompts/prompt-service';
 import type { ProviderRegistry } from '../providers/provider-registry';
 import type { SessionService } from '../sessions/session-service';
 import type { WorkflowService } from '../workflow/workflow-service';
-import { perfEnd, perfStart } from '../utils/perf-logger';
 import {
   contextCountSchema,
   type BackgroundSummaryStatus,
@@ -21,7 +20,7 @@ import {
   type Session,
   type SessionMessage,
 } from '../shared/schema';
-import { extractTaskOutputSummaryPayload, summarizeTaskTurnTrace } from '../shared/result';
+import { extractTaskOutputSummaryPayload } from '../shared/result';
 import { buildSkillSystemMessage, resolveSkillContext } from './skill-context';
 import {
   compactRecentMessageForPrompt,
@@ -682,35 +681,6 @@ function selectSessionSummariesForPrompt(args: {
   return selected;
 }
 
-function sortResultItemsForPrompt(
-  resultItems: TaskContext['resultItems'],
-  memories: readonly MemoryRecord[],
-): TaskContext['resultItems'] {
-  const memoryById = new Map(memories.map((memory) => [memory.id, memory]));
-  return resultItems
-    .map((item, index) => ({ item, index }))
-    .sort((left, right) => {
-      const leftMemory = memoryById.get(left.item.memoryId);
-      const rightMemory = memoryById.get(right.item.memoryId);
-      return comparePromptMemories(leftMemory, rightMemory) || left.index - right.index;
-    })
-    .map(({ item }) => item);
-}
-
-function sortMemoriesForPrompt(memories: readonly MemoryRecord[]): MemoryRecord[] {
-  return [...memories].sort(comparePromptMemories);
-}
-
-function comparePromptMemories(
-  left: Pick<MemoryRecord, 'memoryKind' | 'tags' | 'weight' | 'updatedAt' | 'createdAt'> | undefined,
-  right: Pick<MemoryRecord, 'memoryKind' | 'tags' | 'weight' | 'updatedAt' | 'createdAt'> | undefined,
-): number {
-  return resolveMemoryPriorityRank(right) - resolveMemoryPriorityRank(left)
-    || resolvePromptMemoryWeight(right) - resolvePromptMemoryWeight(left)
-    || compareDateDesc(right?.updatedAt, left?.updatedAt)
-    || compareDateDesc(right?.createdAt, left?.createdAt);
-}
-
 function resolvePromptMemoryWeight(memory: Pick<MemoryRecord, 'weight'> | undefined): number {
   if (!memory || !Number.isFinite(memory.weight)) {
     return 0;
@@ -719,60 +689,11 @@ function resolvePromptMemoryWeight(memory: Pick<MemoryRecord, 'weight'> | undefi
   return memory.weight;
 }
 
-function compareDateDesc(left: string | undefined, right: string | undefined): number {
-  if (!left && !right) {
-    return 0;
-  }
-
-  if (!left) {
-    return 1;
-  }
-
-  if (!right) {
-    return -1;
-  }
-
-  return left.localeCompare(right);
-}
-
 function isSessionSummaryMemory(memory: Pick<MemoryRecord, 'tags'>): boolean {
   return memory.tags.includes('pepe-session-summary');
 }
 
-function dedupeMemoriesById(memories: readonly MemoryRecord[]): MemoryRecord[] {
-  const seenMemoryIds = new Set<string>();
-  const deduped: MemoryRecord[] = [];
 
-  for (const memory of memories) {
-    if (seenMemoryIds.has(memory.id)) {
-      continue;
-    }
-
-    seenMemoryIds.add(memory.id);
-    deduped.push(memory);
-  }
-
-  return deduped;
-}
-
-function dedupeMemoriesByContentHash(memories: readonly MemoryRecord[]): MemoryRecord[] {
-  const seen = new Set<string>();
-  const deduped: MemoryRecord[] = [];
-
-  for (const memory of memories) {
-    if (!memory.contentHash) {
-      // keep memories without contentHash (backward compatibility)
-      deduped.push(memory);
-      continue;
-    }
-    if (!seen.has(memory.contentHash)) {
-      seen.add(memory.contentHash);
-      deduped.push(memory);
-    }
-  }
-
-  return deduped;
-}
 
 function applyBudgetAwareResultTruncation(args: {
   readonly enabled: boolean;
@@ -982,7 +903,6 @@ function selectRecentContextMessages(
   return orderedTurns.flatMap(([turnId, { messages }]) => {
     const parts: string[] = [];
     const maxToolResults = 3;
-    const maxContentLen = 500;
     let toolCount = 0;
     let skippedToolCount = 0;
 
@@ -996,13 +916,7 @@ function selectRecentContextMessages(
           break;
         case 'tool': {
           toolCount++;
-          if (toolCount <= maxToolResults) {
-            const truncated = m.content && m.content.length > maxContentLen
-              ? m.content.slice(0, maxContentLen) + '...'
-              : m.content;
-            const label = m.toolName || (m as any).name || 'tool';
-          //  parts.push(`Tool result [${label}]: ${truncated}`);
-          } else {
+          if (toolCount > maxToolResults) {
             skippedToolCount++;
           }
           break;

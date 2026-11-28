@@ -10,13 +10,11 @@ import { ToolService } from '../../src/tools/tool-service';
 import {
   getToolExecutionPolicy,
   providerEditToolInputSchema,
-  providerExecToolInputSchema,
-  providerGlobToolInputSchema,
-  providerGrepToolInputSchema,
-  providerReadToolInputSchema,
+  providerWriteToolInputSchema,
 } from '../../src/providers/provider-adapter';
 import { nodeSqliteAvailable } from '../helpers/sqlite-runtime';
 import { toolInvocationSchema } from '../../src/shared/schema';
+import type { McpClientManager } from '../../src/mcp/mcp-client';
 
 const tempDirs: string[] = [];
 
@@ -46,40 +44,26 @@ describeIfNodeSqlite('tool service', () => {
       },
     } as unknown as ToolInvocationRepository;
     const service = new ToolService({ repository, cwd: process.cwd() });
-    const taskRootExplanation = 'The task root is the task target directory when one is set; otherwise it is the workspace root.';
 
-    expect(service.describeTools()).toEqual([
-      {
-        name: 'glob',
-        description: `Match repository paths by glob pattern relative to the current task root. ${taskRootExplanation}`,
-        inputSchema: providerGlobToolInputSchema,
-        executionPolicy: getToolExecutionPolicy('glob'),
-      },
-      {
-        name: 'grep',
-        description: `Search repository files by regex pattern and optional include glob under the current task root. ${taskRootExplanation}`,
-        inputSchema: providerGrepToolInputSchema,
-        executionPolicy: getToolExecutionPolicy('grep'),
-      },
-      {
-        name: 'exec',
-        description: `Run a local executable command without a shell using the current task root as cwd. ${taskRootExplanation} Requires user approval before execution.`,
-        inputSchema: providerExecToolInputSchema,
-        executionPolicy: getToolExecutionPolicy('exec'),
-      },
-      {
-        name: 'read',
-        description: `Read a text file by relative path or absolute path within the current task root and return numbered lines with bounded output. Optionally provide startLine and endLine to read a specific range. ${taskRootExplanation}`,
-        inputSchema: providerReadToolInputSchema,
-        executionPolicy: getToolExecutionPolicy('read'),
-      },
-      {
-        name: 'edit',
-        description: `Edit a text file within the current task root by replacing one exact text match, optionally constrained to a line range. ${taskRootExplanation} Requires user approval before execution.`,
-        inputSchema: providerEditToolInputSchema,
-        executionPolicy: getToolExecutionPolicy('edit'),
-      },
-    ]);
+    const tools = service.describeTools();
+
+    // 每个广告工具都必须带可用的 JSON Schema 与执行策略。
+    for (const tool of tools) {
+      expect(tool.inputSchema.type).toBe('object');
+      expect(typeof tool.description).toBe('string');
+      expect(tool.description.length).toBeGreaterThan(0);
+      expect(tool.executionPolicy).toBe(getToolExecutionPolicy(tool.name));
+    }
+
+    // edit 与 write 必须分享同一条决策规则，否则模型会继续全部走 edit。
+    const edit = tools.find((tool) => tool.name === 'edit');
+    const write = tools.find((tool) => tool.name === 'write');
+    const decisionRule = 'call write once (no prior read, no oldText matching)';
+    expect(edit?.description).toContain(decisionRule);
+    expect(write?.description).toContain(decisionRule);
+    expect(edit?.description).toContain('read it first and call edit with the exact current block');
+    // edit 描述不得再宣传空 oldText + 行范围（provider schema 会拒绝）。
+    expect(edit?.description).not.toContain('Passing oldText:"" with startLine/endLine');
   });
 
   it('reads a workspace file with bounded numbered output', async () => {
@@ -356,5 +340,68 @@ describe('ToolService with MCP tools', () => {
     expect(() => toolInvocationSchema.parse({ ...base, toolName: 'spawn_subagent' })).not.toThrow();
     expect(() => toolInvocationSchema.parse({ ...base, toolName: 'check_subagent' })).not.toThrow();
     expect(() => toolInvocationSchema.parse({ ...base, toolName: 'mcp__filesystem__read_file' })).not.toThrow();
+  });
+
+  it('MCP isError results surface as failed invocations with readable text', async () => {
+    const repository = {
+      create: (input: Record<string, unknown>) => ({ id: 'invocation-1', ...input }),
+    } as unknown as ToolInvocationRepository;
+
+    const executeTool = vi.fn(async () => ({
+      content: [{ type: 'text', text: 'boom: image unreadable' }],
+      isError: true,
+    }));
+    const service = new ToolService({
+      repository,
+      cwd: process.cwd(),
+      mcpClientManager: { executeTool } as unknown as McpClientManager,
+    });
+
+    const { invocation, output } = await service.execute({
+      toolName: 'mcp__deepseek-vision__describe_image',
+      taskId: 'task-1',
+      args: { filePath: 'a.png' },
+    } as never);
+
+    expect(output.status).toBe('failed');
+    expect(output.output).toEqual(['boom: image unreadable']);
+    expect(output.summary).toContain('MCP tool failed');
+    expect(invocation.resultStatus).toBe('failed');
+  });
+});
+
+// P2 回归：catalog 契约不依赖 SQLite，可在任何运行环境执行。
+describe('tool catalog contract', () => {
+  const repository = {
+    create() {
+      throw new Error('not used');
+    },
+    listByTask() {
+      return [];
+    },
+  } as unknown as ToolInvocationRepository;
+
+  it('advertises edit and write together with consistent whole-file semantics', () => {
+    const service = new ToolService({ repository, cwd: process.cwd() });
+    const tools = service.describeTools();
+    const names = tools.map((tool) => tool.name);
+
+    expect(names).toContain('read');
+    expect(names).toContain('edit');
+    expect(names).toContain('write');
+
+    const editTool = tools.find((tool) => tool.name === 'edit');
+    const writeTool = tools.find((tool) => tool.name === 'write');
+    expect(editTool?.inputSchema).toEqual(providerEditToolInputSchema);
+    expect(writeTool?.inputSchema).toEqual(providerWriteToolInputSchema);
+    expect(editTool?.executionPolicy).toBe('approval-required');
+    expect(writeTool?.executionPolicy).toBe('approval-required');
+
+    // 广告文案必须与运行期语义一致：空 oldText + 无行范围 = 整文件覆盖。
+    const oldTextDescription =
+      (providerEditToolInputSchema.properties as Record<string, { description?: string }>).oldText
+        .description ?? '';
+    expect(oldTextDescription).toMatch(/overwrites the entire file/i);
+    expect(editTool?.description).toMatch(/overwrites the whole file/i);
   });
 });

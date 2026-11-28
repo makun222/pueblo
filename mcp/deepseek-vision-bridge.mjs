@@ -43,13 +43,15 @@ export const BRIDGE_SERVER_NAME = 'DeepSeek Vision (exp)';
 export const BRIDGE_SERVER_VERSION = '0.1.0';
 export const BRIDGE_PROTOCOL_VERSION = '2024-11-05';
 
-export const VISION_MODEL = 'deepseek-v4-flash-vision-exp';
+export const VISION_MODEL = 'deepseek-flash';
 export const VISION_API_URL = 'https://api.deepseek.com/chat/completions';
 export const MAX_IMAGE_BYTES = 32 * 1024 * 1024; // upstream limit: 32 MiB
 export const DEFAULT_PROMPT = 'Describe this image, including any visible text.';
-export const DEFAULT_MAX_TOKENS = 4096;
+export const DEFAULT_MAX_TOKENS = 8192;
 export const MIN_MAX_TOKENS = 1;
 export const MAX_MAX_TOKENS = 16384;
+// Thinking mode spends tokens on reasoning_content first; give it the full budget.
+export const THINKING_MIN_MAX_TOKENS = 16384;
 export const DEFAULT_HTTP_TIMEOUT_MS = 25_000; // stays under client 30s timeout
 
 const MIME_BY_EXT = {
@@ -89,6 +91,12 @@ const DESCRIBE_IMAGE_TOOL = {
         description: `Optional max output tokens (default ${DEFAULT_MAX_TOKENS}, range ${MIN_MAX_TOKENS}–${MAX_MAX_TOKENS}).`,
         minimum: MIN_MAX_TOKENS,
         maximum: MAX_MAX_TOKENS,
+      },
+      thinking: {
+        type: 'boolean',
+        description:
+          'Optional: enable DeepSeek thinking mode for hard visual reasoning ' +
+          `(forces maxTokens >= ${THINKING_MIN_MAX_TOKENS}). Default false.`,
       },
     },
     required: ['filePath'],
@@ -174,7 +182,18 @@ export function createVisionBridgeServer(options = {}) {
       maxTokens = args.maxTokens;
     }
 
-    return { filePath: filePath.trim(), prompt, maxTokens };
+    let thinking = false;
+    if (args.thinking !== undefined) {
+      if (typeof args.thinking !== 'boolean') {
+        throw new ToolFailure('参数 thinking 必须是布尔值');
+      }
+      thinking = args.thinking;
+    }
+    if (thinking && maxTokens < THINKING_MIN_MAX_TOKENS) {
+      maxTokens = THINKING_MIN_MAX_TOKENS;
+    }
+
+    return { filePath: filePath.trim(), prompt, maxTokens, thinking };
   }
 
   function assertAllowedPath(filePath) {
@@ -187,7 +206,43 @@ export function createVisionBridgeServer(options = {}) {
     );
   }
 
-  async function extractVisionText(payload) {
+  /**
+   * Build an actionable error for "HTTP 200 but no answer text".
+   * Never returns reasoning_content — it is the model's chain of thought, not
+   * an answer, and must not leak into the conversation.
+   */
+  function describeEmptyVisionContent(payload) {
+    const choice = payload?.choices?.[0];
+    const message = choice?.message ?? {};
+    const content = message.content;
+    const contentLength =
+      typeof content === 'string' ? content.length : Array.isArray(content) ? content.length : 0;
+    const reasoning =
+      typeof message.reasoning_content === 'string' ? message.reasoning_content : '';
+    const usage = payload?.usage ?? {};
+    const reasoningTokens = usage.completion_tokens_details?.reasoning_tokens;
+
+    const facts = [
+      `finish_reason=${choice?.finish_reason ?? 'unknown'}`,
+      `content.length=${contentLength}`,
+      `reasoning_content.length=${reasoning.length}`,
+      `completion_tokens=${usage.completion_tokens ?? '?'}`,
+      `reasoning_tokens=${reasoningTokens ?? '?'}`,
+    ];
+
+    let hint = '';
+    if (choice?.finish_reason === 'length') {
+      hint =
+        reasoning.length > 0
+          ? '：思考预算耗尽，正文被截断。请重试（默认已关闭 thinking），或提高 maxTokens / 简化 prompt。'
+          : '：输出达到 max_tokens 上限被截断，请提高 maxTokens。';
+    } else if (reasoning.length > 0) {
+      hint = '：模型只产出了思考内容，没有产出正文。请重试，或显式切换 thinking。';
+    }
+    return `未找到文本内容（${facts.join('，')}）${hint}`;
+  }
+
+  function extractVisionText(payload) {
     const raw = payload?.choices?.[0]?.message?.content;
     if (typeof raw === 'string' && raw.trim() !== '') return raw.trim();
     if (Array.isArray(raw)) {
@@ -197,11 +252,11 @@ export function createVisionBridgeServer(options = {}) {
         .filter((t) => t.trim() !== '');
       if (parts.length > 0) return parts.join('\n').trim();
     }
-    throw new ToolFailure('DeepSeek vision API 返回中未找到文本内容');
+    throw new ToolFailure(describeEmptyVisionContent(payload));
   }
 
   async function callDescribeImage(args) {
-    const { filePath, prompt, maxTokens } = validateFileArgs(args);
+    const { filePath, prompt, maxTokens, thinking } = validateFileArgs(args);
     assertAllowedPath(filePath);
 
     const mime = mimeForPath(filePath);
@@ -230,9 +285,12 @@ export function createVisionBridgeServer(options = {}) {
       throw new ToolFailure('缺少 DEEPSEEK_API_KEY：无法调用 DeepSeek vision API');
     }
 
-    const body = JSON.stringify({
+    const requestBody = {
       model,
       max_tokens: maxTokens,
+      // Thinking is on by default upstream; an empty `content` with a long
+      // `reasoning_content` is exactly how that fails. Default to fast mode.
+      thinking: { type: thinking ? 'enabled' : 'disabled' },
       messages: [
         {
           role: 'user',
@@ -242,7 +300,9 @@ export function createVisionBridgeServer(options = {}) {
           ],
         },
       ],
-    });
+    };
+    if (thinking) requestBody.reasoning_effort = 'high';
+    const body = JSON.stringify(requestBody);
 
     const controller = new AbortController();
     activeController = controller;

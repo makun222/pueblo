@@ -22,7 +22,7 @@ import type {
 	LoopConfig,
 	LoopProgressEvent,
 } from '../../agent/loop-runner.js';
-import type { LoopJobStatus, OnRoundProgress } from '../../shared/result.js';
+import type { LoopJobStatus } from '../../shared/result.js';
 
 // ---------------------------------------------------------------------------
 // Call-model callback type

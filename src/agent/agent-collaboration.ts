@@ -236,7 +236,7 @@ export class AgentCollaborationService {
     let inputContext = `Goal: ${goal}\nRound: ${roundNumber}\n`;
     if (previousResults.size > 0) {
       inputContext += '\n--- Output from previous nodes ---\n';
-      for (const [prevNodeId, prevResult] of previousResults) {
+      for (const prevResult of previousResults.values()) {
         if (prevResult.outputSummary) {
           inputContext += `[${prevResult.nodeId}] ${prevResult.outputSummary}\n`;
         }

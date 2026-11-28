@@ -81,23 +81,6 @@ function scanForFlag(text: string, flag: string): boolean {
   return text.includes(flag);
 }
 
-/**
- * Build a prompt that asks the LLM whether the goal has been met.
- * Returns an assistant-formatted prompt string.
- */
-function buildJudgePrompt(goal: string, lastOutput: string): string {
-  return [
-    'You are a goal-completion judge. Review the following task output and determine',
-    'whether the stated goal has been fully achieved. Respond with ONLY the word',
-    '"MET" if the goal has been completely achieved, or "NOT_MET" if more work remains.',
-    '',
-    `Goal: ${goal}`,
-    '',
-    `Task Output:`,
-    lastOutput,
-  ].join('\n');
-}
-
 // ---------------------------------------------------------------------------
 // LoopRunner
 // ---------------------------------------------------------------------------

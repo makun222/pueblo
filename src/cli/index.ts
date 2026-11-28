@@ -7,11 +7,8 @@ import { createInterface } from 'node:readline/promises';
 import fs from 'node:fs';
 import path from 'node:path';
 import { setAutoSaveEnabled } from '../shared/auto-save-state';
-import { amberLogger } from '../utils/logger';
-import { perfEnd, perfLog, perfStart } from '../utils/perf-logger';
-import { guardVagueGoal, type CallModelFn } from '../utils/guard-vague-goal';
+import { perfLog } from '../utils/perf-logger';
 import { Command } from 'commander';
-import { createTaskContext } from '../agent/task-context';
 import { TurnIndexer } from '../agent/turn-indexer';
 import { AgentInstanceRepository } from '../agent/agent-instance-repository';
 import { AgentInstanceService } from '../agent/agent-instance-service';
@@ -68,6 +65,7 @@ import { createSqliteDatabase } from '../persistence/sqlite';
 import { mcpClientManager } from '../mcp/mcp-client';
 import { DeepSeekAdapter } from '../providers/deepseek-adapter';
 import { resolveDeepSeekApiKey, resolveDeepSeekAuth } from '../providers/deepseek-auth';
+import { DeepSeekToolsClient } from '../providers/deepseek-tools-client';
 import { createDeepSeekProfile } from '../providers/deepseek-profile';
 import { GitHubCopilotAdapter } from '../providers/github-copilot-adapter';
 import {
@@ -79,10 +77,9 @@ import {
 import { resolveGitHubCopilotAuth, resolveGitHubCopilotToken } from '../providers/github-copilot-auth';
 import { createDefaultCredentialStore, type CredentialStore } from '../providers/credential-store';
 import { createGitHubCopilotProfile } from '../providers/github-copilot-profile';
-import { InMemoryProviderAdapter, type ProviderRequestMetrics } from '../providers/provider-adapter';
+import { type ProviderRequestMetrics } from '../providers/provider-adapter';
 import { ProviderError } from '../providers/provider-errors';
 import { ModelService } from '../providers/model-service';
-import { createProviderProfile } from '../providers/provider-profile';
 import { createConfiguredProviderRegistry, registerGenericProvider } from '../providers/provider-registry-factory';
 import { ProviderRegistry } from '../providers/provider-registry';
 import {
@@ -98,11 +95,9 @@ import {
   failureResult,
   formatCommandResult,
   formatError,
-  type ParsedTaskOutputSummary,
   type ActionSuggestion,
   summarizeModelMessageTrace,
-  successResult,
-} from '../shared/result';
+  successResult } from '../shared/result';
 import { generatePipeline, amberRun } from '../amber/index.js';
 import { MemoryRepository } from '../memory/memory-repository';
 import { MemoryService } from '../memory/memory-service';
@@ -126,7 +121,7 @@ import { WorkflowRepository } from '../workflow/workflow-repository';
 import { WorkflowRouter } from '../workflow/workflow-router';
 import { WorkflowService } from '../workflow/workflow-service';
 import { WorkflowSupervisor } from '../workflow/workflow-supervisor';
-import { resolveContinuation, type ContinuationDecision } from '../workflow/workflow-continuation-policy';
+import { resolveContinuation } from '../workflow/workflow-continuation-policy';
 import type { DesktopProviderStatuses, DesktopRuntimeStatus } from '../desktop/shared/ipc-contract';
 import type { AgentProfileTemplate, AgentSessionSummary, InputAttachmentManifest, IpcInputEnvelope, MemoryRecord, Session, WorkflowInstance, WorkflowType } from '../shared/schema';
 import { isTaskCancellationError } from '../shared/task-cancellation';
@@ -134,7 +129,6 @@ import { registerSubAgentTools } from '../agent/subagent';
 import { createRuntimeCoordinator } from '../app/runtime';
 import { ChannelService } from '../channel/channel-service';
 import { createChannelRegistry } from '../channel/channel-registry-factory';
-import { createChannelCommand } from '../commands/channel-command';
 import { loadChannelsConfig } from '../channel/channel-config';
 
 export async function main(argv: string[] = process.argv): Promise<void> {
@@ -533,6 +527,12 @@ export function createCliDependencies(
   const agentInstanceService = new AgentInstanceService(agentInstanceRepository, new AgentTemplateLoader(cliProjectRoot));
   const pepeResultService = new PepeResultService(memoryService, currentConfig.pepe);
   const toolInvocationRepository = new ToolInvocationRepository({ connection: database.connection });
+  // DeepSeek 网页搜索/抓取：getApiKey 惰性解析，便于运行期配置热更新；
+  // 未配置 Key 时 client.isConfigured() 为 false，search/fetch 不会被注册给模型。
+  const deepSeekToolsClient = new DeepSeekToolsClient({
+    getApiKey: () => resolveDeepSeekApiKey(currentConfig, { credentialStore })?.apiKey ?? null,
+    getBaseUrl: () => currentConfig.deepseek.baseUrl,
+  });
   const toolService = new ToolService({
     repository: toolInvocationRepository,
     cwd: () => currentWorkspace,
@@ -540,6 +540,7 @@ export function createCliDependencies(
     editShadowRoot: () => path.resolve(currentWorkspace, '.pueblo', 'shadow-edits'),
     memoRecallTool,
     mcpClientManager: options.mcpClientManager,
+    deepSeekToolsClient,
   });
   const workflowRepository = new WorkflowRepository({ connection: database.connection });
   const workflowRegistry = new WorkflowRegistry([
@@ -2482,36 +2483,6 @@ function registerDeepSeekProvider(
   );
 }
 
-function createFallbackProviderSetting(
-  providerId: string | null,
-  githubCredentialSource: ReturnType<typeof resolveGitHubCopilotAuth>['credentialSource'],
-  deepseekCredentialSource: ReturnType<typeof resolveDeepSeekAuth>['credentialSource'],
-) {
-  if (providerId === 'github-copilot') {
-    return {
-      providerId,
-      defaultModelId: 'copilot-chat',
-      enabled: true,
-      credentialSource: githubCredentialSource,
-    };
-  }
-
-  if (providerId === 'deepseek') {
-    return {
-      providerId,
-      defaultModelId: 'deepseek-v4-flash',
-      enabled: true,
-      credentialSource: deepseekCredentialSource,
-    };
-  }
-
-  return {
-    providerId: providerId ?? 'openai',
-    defaultModelId: 'gpt-4.1-mini',
-    enabled: true,
-    credentialSource: 'env' as const,
-  };
-}
 
 function createTerminalLineReader(): { readLine: (prompt: string) => Promise<string>; close: () => void } {
   const readline = createInterface({

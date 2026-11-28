@@ -51,6 +51,7 @@ design/
 | amber-init.md | `design/subsystem/amber-init.md` | `docs/amber-init-design.md` | ✅ 已迁移 |
 | context-resolver.md | `design/subsystem/context-resolver.md` | `designs/optimize-context-resolver.md` / `.kilo/plans/optimize-context-resolver.md` | ✅ 已迁移（已合并，.kilo/plans 版本已重定向） |
 | context-budget-system-redesign.md | `design/subsystem/context-budget-system-redesign.md` | `agent-15a2e5cb-../context-budget-system-redesign.md` | ✅ 已迁移 |
+| edit-tool-improvement.md | `design/edit-tool-improvement.md` | 2026-07 草案，原地改写为 as-built | ✅ 活跃 |
 
 ### plan/ — 实施计划
 

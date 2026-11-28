@@ -508,16 +508,6 @@ function toGitHubCopilotMessage(message: ProviderMessage): { role: string; conte
   };
 }
 
-function extractGitHubCopilotOutput(payload: GitHubCopilotResponsePayload): string {
-  const result = extractGitHubCopilotStepResult(payload);
-
-  if (result.type !== 'final') {
-    throw new ProviderError('GitHub Copilot returned a tool call where final output was required');
-  }
-
-  return result.outputSummary;
-}
-
 function extractGitHubCopilotStepResult(
   payload: GitHubCopilotResponsePayload,
   availableToolNames?: ReadonlySet<string>,
@@ -630,6 +620,18 @@ function parseGitHubCopilotToolCall(
         toolCallId,
         toolName: 'undo_edit' as const,
         args: parseProviderToolArgsOrThrow('github-copilot', 'undo_edit', parsedArguments),
+      };
+    case 'search':
+      return {
+        toolCallId,
+        toolName: 'search' as const,
+        args: parseProviderToolArgsOrThrow('github-copilot', 'search', parsedArguments),
+      };
+    case 'fetch':
+      return {
+        toolCallId,
+        toolName: 'fetch' as const,
+        args: parseProviderToolArgsOrThrow('github-copilot', 'fetch', parsedArguments),
       };
     case 'memo_recall':
       return {

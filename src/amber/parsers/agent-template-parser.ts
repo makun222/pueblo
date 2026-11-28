@@ -11,8 +11,6 @@ import { getDefaultModelIdentifier } from '../../shared/config.js';
 // 解析 agent.md 内部结构
 // ---------------------------------------------------------------------------
 
-/** agent.md 各指令段的解析器 */
-const DIRECTIVE_SECTION_REGEX = /^##\s+(\w+)(?:\s+Directives)?\s*$/im;
 const DIRECTIVE_ITEM_REGEX = /^[-*]\s+(.+)$/;
 const MODEL_PATTERN = /model\s*[:=]\s*([a-zA-Z0-9_-]+)\/([a-zA-Z0-9._-]+)/i;
 

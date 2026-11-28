@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import type { McpServerConfig } from '../../shared/ipc-contract';
+import type { McpConnectionSummary, McpCredentialSaveResult, McpServerConfig } from '../../shared/ipc-contract';
 
 interface McpServerEntry {
   id: string;
@@ -8,12 +8,13 @@ interface McpServerEntry {
   args: string[];
   env?: Record<string, string>;
   description?: string;
-}
-
-interface ConnectionStatus {
-  serverId: string;
-  connected: boolean;
-  error?: string;
+  enabled: boolean;
+  /**
+   * Name of the env var the child process expects the stored secret under.
+   * Without it a saved credential is never injected, so it must survive edits
+   * and be editable in the form.
+   */
+  apiKeyName?: string;
 }
 
 export interface McpManagerProps {
@@ -22,7 +23,7 @@ export interface McpManagerProps {
 
 export const McpManager: React.FC<McpManagerProps> = ({ onClose }) => {
   const [servers, setServers] = useState<McpServerEntry[]>([]);
-  const [connStatus, setConnStatus] = useState<Map<string, boolean>>(new Map());
+  const [connStatus, setConnStatus] = useState<Map<string, McpConnectionSummary>>(new Map());
   const [editingServer, setEditingServer] = useState<McpServerEntry | null>(null);
   const [isAdding, setIsAdding] = useState(false);
   const [testResult, setTestResult] = useState<string | null>(null);
@@ -34,23 +35,24 @@ export const McpManager: React.FC<McpManagerProps> = ({ onClose }) => {
   const [formArgs, setFormArgs] = useState('');
   const [formDescription, setFormDescription] = useState('');
   const [formEnv, setFormEnv] = useState('');
+  const [formApiKeyName, setFormApiKeyName] = useState('');
   const [validationErrors, setValidationErrors] = useState<Record<string, string>>({});
   const [infoMessages, setInfoMessages] = useState<Record<string, string>>({});
   const [showExample, setShowExample] = useState(false);
 
   const loadServers = useCallback(async () => {
     try {
-      const list = await window.electronAPI.mcpListServers();
+      const [list, summaries] = await Promise.all([
+        window.electronAPI.mcpListServers(),
+        window.electronAPI.mcpGetConnectionStates(),
+      ]);
       setServers(list);
-      // Refresh connection status
-      const statusMap = new Map<string, boolean>();
-      for (const srv of list) {
-        try {
-          const status = await window.electronAPI.mcpTestConnection(srv);
-          statusMap.set(srv.id, status.success);
-        } catch {
-          statusMap.set(srv.id, false);
-        }
+      // One cheap snapshot instead of N probes. `mcpTestConnection` spawns a
+      // child process (with retries) per server, so using it to paint status
+      // meant every render of this panel started N processes.
+      const statusMap = new Map<string, McpConnectionSummary>();
+      for (const summary of summaries) {
+        statusMap.set(summary.serverId, summary);
       }
       setConnStatus(statusMap);
     } catch (err) {
@@ -59,8 +61,92 @@ export const McpManager: React.FC<McpManagerProps> = ({ onClose }) => {
   }, []);
 
   useEffect(() => {
-    loadServers();
+    void loadServers();
+
+    // Cross-window sync. A single `McpManager` instance is mounted in the main
+    // window AND in the standalone manager window, so both must react to the
+    // main-process broadcast; otherwise they only refresh on local actions and
+    // drift apart (e.g. delete in one window, stale row in the other).
+    // `loadServers` re-reads the list *and* the connection snapshot, so the
+    // event handler does not need the payload.
+    const unsubscribe = window.electronAPI.onMcpServerListChanged(() => {
+      void loadServers();
+    });
+    return unsubscribe;
   }, [loadServers]);
+
+  /**
+   * Which server row currently has its credential editor open, and the draft
+   * secret. Kept per-row (not in the add/edit server form) because a credential
+   * is an independent concern: it is write-only and its effect is a reconnect.
+   */
+  const [credentialServerId, setCredentialServerId] = useState<string | null>(null);
+  const [credentialValue, setCredentialValue] = useState('');
+  const [credentialBusy, setCredentialBusy] = useState(false);
+  const [credentialNote, setCredentialNote] = useState<Record<string, string>>({});
+
+  const describeCredentialResult = (result: McpCredentialSaveResult): string => {
+    switch (result.status) {
+      case 'connected':
+        return `Key injected as ${result.apiKeyName}; reconnected with ${result.toolCount} tool(s).`;
+      case 'error':
+        return `Key injected as ${result.apiKeyName}, but connection failed: ${result.error ?? 'unknown error'}`;
+      case 'no-api-key-name':
+        return 'Saved, but this server declares no apiKeyName, so the key cannot be injected. Set apiKeyName in the server form.';
+      case 'disabled':
+        return 'Saved. Server is disabled, so nothing was spawned yet.';
+      case 'not-found':
+        return 'Saved, but no server with this id was found; key stored without effect.';
+      default:
+        return 'Saved.';
+    }
+  };
+
+  const handleSaveCredential = useCallback(
+    async (serverId: string) => {
+      if (!credentialValue.trim()) {
+        setCredentialNote((prev) => ({ ...prev, [serverId]: 'Enter a key first.' }));
+        return;
+      }
+      setCredentialBusy(true);
+      try {
+        const result = await window.electronAPI.mcpSaveCredential(serverId, credentialValue.trim());
+        setCredentialNote((prev) => ({ ...prev, [serverId]: describeCredentialResult(result) }));
+        // The secret is write-only: never keep it in component state longer
+        // than the single IPC round-trip that consumes it.
+        setCredentialValue('');
+        setCredentialServerId(null);
+        await loadServers();
+      } catch (err) {
+        setCredentialNote((prev) => ({
+          ...prev,
+          [serverId]: `Failed to save: ${err instanceof Error ? err.message : String(err)}`,
+        }));
+      } finally {
+        setCredentialBusy(false);
+      }
+    },
+    [credentialValue, loadServers],
+  );
+
+  const handleDeleteCredential = useCallback(
+    async (serverId: string) => {
+      setCredentialBusy(true);
+      try {
+        const result = await window.electronAPI.mcpDeleteCredential(serverId);
+        setCredentialNote((prev) => ({ ...prev, [serverId]: describeCredentialResult(result) }));
+        await loadServers();
+      } catch (err) {
+        setCredentialNote((prev) => ({
+          ...prev,
+          [serverId]: `Failed to delete: ${err instanceof Error ? err.message : String(err)}`,
+        }));
+      } finally {
+        setCredentialBusy(false);
+      }
+    },
+    [loadServers],
+  );
 
   const resetForm = useCallback(() => {
     setFormName('');
@@ -68,6 +154,7 @@ export const McpManager: React.FC<McpManagerProps> = ({ onClose }) => {
     setFormArgs('');
     setFormDescription('');
     setFormEnv('');
+    setFormApiKeyName('');
     setEditingServer(null);
     setIsAdding(false);
     setTestResult(null);
@@ -85,6 +172,7 @@ export const McpManager: React.FC<McpManagerProps> = ({ onClose }) => {
     setFormArgs(server.args.join(' '));
     setFormDescription(server.description || '');
     setFormEnv(server.env ? Object.entries(server.env).map(([k, v]) => `${k}=${v}`).join('\n') : '');
+    setFormApiKeyName(server.apiKeyName || '');
     setIsAdding(false);
   }, []);
 
@@ -142,6 +230,11 @@ export const McpManager: React.FC<McpManagerProps> = ({ onClose }) => {
       command: formCommand.trim(),
       args: formArgs.trim() ? formArgs.trim().split(/\s+/) : [],
       description: formDescription.trim() || undefined,
+      // Preserve lifecycle flags on edit: `enabled` and `apiKeyName` are not
+      // cosmetic — dropping apiKeyName silently disables credential injection
+      // for a server that previously worked.
+      enabled: editingServer?.enabled ?? true,
+      apiKeyName: formApiKeyName.trim() || undefined,
       env: formEnv.trim()
         ? Object.fromEntries(
             formEnv
@@ -157,13 +250,13 @@ export const McpManager: React.FC<McpManagerProps> = ({ onClose }) => {
     };
 
     try {
-      await window.electronAPI.mcpUpdateServer({ ...entry, enabled: true });
+      await window.electronAPI.mcpUpdateServer(entry);
       resetForm();
       await loadServers();
     } catch (err) {
       setTestResult(`Failed to save: ${err instanceof Error ? err.message : String(err)}`);
     }
-  }, [formName, formCommand, formArgs, formDescription, formEnv, editingServer, resetForm, loadServers]);
+  }, [formName, formCommand, formArgs, formDescription, formEnv, formApiKeyName, editingServer, resetForm, loadServers]);
 
   const handleDelete = useCallback(
     async (serverId: string) => {
@@ -191,7 +284,12 @@ export const McpManager: React.FC<McpManagerProps> = ({ onClose }) => {
         setTestResult(`✅ Connection successful — ${toolCount} tool(s) discovered`);
         setConnStatus((prev) => {
           const next = new Map(prev);
-          next.set(server.id, result.success);
+          next.set(server.id, {
+            serverId: server.id,
+            status: result.success ? 'connected' : 'error',
+            toolCount,
+            lastError: result.success ? null : (result.error ?? null),
+          });
           return next;
         });
       } catch (err) {
@@ -230,34 +328,95 @@ export const McpManager: React.FC<McpManagerProps> = ({ onClose }) => {
             )}
 
             <ul className="mcp-manager-server-list">
-              {servers.map((server, idx) => (
-                <li key={server.id} className="mcp-manager-server-item">
-                  <div className="mcp-manager-server-info">
-                    <span className="mcp-manager-server-name">{server.name}</span>
-                    <span className="mcp-manager-server-command">{server.command}</span>
-                    <span
-                      className={`mcp-manager-server-status ${connStatus.get(server.id) ? 'connected' : 'disconnected'}`}
-                    >
-                      {connStatus.get(server.id) ? '\u25CF Connected' : '\u25CB Disconnected'}
-                    </span>
-                  </div>
-                  <div className="mcp-manager-server-actions">
-                    <button
-                      className="mcp-manager-btn mcp-manager-btn-test"
-                      onClick={() => handleTestConnection(idx)}
-                      disabled={connectingIndex === idx}
-                    >
-                      {connectingIndex === idx ? '⏳ Connecting...' : 'Test'}
-                    </button>
-                    <button className="mcp-manager-btn mcp-manager-btn-edit" onClick={() => openEditForm(server)}>
-                      Edit
-                    </button>
-                    <button className="mcp-manager-btn mcp-manager-btn-delete" onClick={() => handleDelete(server.id)}>
-                      Delete
-                    </button>
-                  </div>
-                </li>
-              ))}
+              {servers.map((server, idx) => {
+                const summary = connStatus.get(server.id);
+                const status = summary?.status ?? (server.enabled ? 'disconnected' : 'disabled');
+                const isCredentialOpen = credentialServerId === server.id;
+                return (
+                  <li key={server.id} className="mcp-manager-server-item">
+                    <div className="mcp-manager-server-info">
+                      <span className="mcp-manager-server-name">{server.name}</span>
+                      <span className="mcp-manager-server-command">{server.command}</span>
+                      <span
+                        className={`mcp-manager-server-status ${status === 'connected' ? 'connected' : 'disconnected'}`}
+                        title={summary?.lastError ?? undefined}
+                      >
+                        {status === 'connected'
+                          ? `\u25CF Connected${summary && summary.toolCount > 0 ? ` (${summary.toolCount} tools)` : ''}`
+                          : status === 'error'
+                            ? '\u25CF Error'
+                            : `\u25CB ${status.charAt(0).toUpperCase()}${status.slice(1)}`}
+                      </span>
+                      {server.apiKeyName && (
+                        <span className="mcp-manager-server-command" title="Env var that receives the stored credential">
+                          🔑 {server.apiKeyName}
+                        </span>
+                      )}
+                    </div>
+                    <div className="mcp-manager-server-actions">
+                      <button
+                        className="mcp-manager-btn mcp-manager-btn-test"
+                        onClick={() => handleTestConnection(idx)}
+                        disabled={connectingIndex === idx}
+                      >
+                        {connectingIndex === idx ? '⏳ Connecting...' : 'Test'}
+                      </button>
+                      <button className="mcp-manager-btn mcp-manager-btn-edit" onClick={() => openEditForm(server)}>
+                        Edit
+                      </button>
+                      <button
+                        className="mcp-manager-btn mcp-manager-btn-secondary"
+                        onClick={() => {
+                          setCredentialServerId(isCredentialOpen ? null : server.id);
+                          setCredentialValue('');
+                        }}
+                        disabled={!server.apiKeyName}
+                        title={
+                          server.apiKeyName
+                            ? `Store the credential injected as ${server.apiKeyName}`
+                            : 'Set apiKeyName in Edit first — otherwise a key cannot be injected'
+                        }
+                      >
+                        {isCredentialOpen ? 'Close Key' : 'Key'}
+                      </button>
+                      <button className="mcp-manager-btn mcp-manager-btn-delete" onClick={() => handleDelete(server.id)}>
+                        Delete
+                      </button>
+                    </div>
+                    {isCredentialOpen && (
+                      <div className="mcp-manager-server-actions" style={{ marginTop: 8, gap: 8, flexWrap: 'wrap' }}>
+                        <input
+                          type="password"
+                          autoFocus
+                          placeholder={`Secret for ${server.apiKeyName}`}
+                          value={credentialValue}
+                          onChange={(e) => setCredentialValue(e.target.value)}
+                          style={{ flex: '1 1 220px', minWidth: 160 }}
+                        />
+                        <button
+                          className="mcp-manager-btn mcp-manager-btn-save"
+                          onClick={() => handleSaveCredential(server.id)}
+                          disabled={credentialBusy}
+                        >
+                          {credentialBusy ? 'Saving...' : 'Save & Reconnect'}
+                        </button>
+                        <button
+                          className="mcp-manager-btn mcp-manager-btn-secondary"
+                          onClick={() => handleDeleteCredential(server.id)}
+                          disabled={credentialBusy}
+                        >
+                          Clear Key
+                        </button>
+                      </div>
+                    )}
+                    {credentialNote[server.id] && (
+                      <div className="mcp-manager-test-result" style={{ marginTop: 6 }}>
+                        {credentialNote[server.id]}
+                      </div>
+                    )}
+                  </li>
+                );
+              })}
             </ul>
           </div>
 
@@ -354,6 +513,20 @@ DEBUG=true`}</pre>
                   onChange={(e) => setFormDescription(e.target.value)}
                   placeholder="Optional description"
                 />
+              </label>
+
+              <label className="mcp-manager-field">
+                <span>API Key Env Var (apiKeyName)</span>
+                <input
+                  type="text"
+                  value={formApiKeyName}
+                  onChange={(e) => setFormApiKeyName(e.target.value)}
+                  placeholder="e.g., DEEPSEEK_API_KEY"
+                />
+                <span className="mcp-manager-server-command">
+                  Name of the env var the server process reads. The secret itself is stored separately via the
+                  Key button, never in this config file.
+                </span>
               </label>
 
               <label className="mcp-manager-field">

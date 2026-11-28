@@ -58,6 +58,47 @@ export interface McpConnectionState {
   lastDiscoveredAt: number | null;
 }
 
+/**
+ * IPC-safe projection of a connection. `McpConnectionState` holds a
+ * ChildProcess handle and cannot cross the IPC boundary, so the renderer
+ * only ever receives this summary.
+ */
+export interface McpConnectionSummary {
+  serverId: string;
+  status: 'disconnected' | 'connecting' | 'connected' | 'error';
+  toolCount: number;
+  lastError: string | null;
+}
+
+/**
+ * Outcome of writing/deleting an MCP credential.
+ *
+ * The credential store is write-only from the renderer's point of view: this
+ * result reports *effects* (did the process pick the key up?) and never the
+ * secret itself.
+ */
+export interface McpCredentialSaveResult {
+  /** Server id the credential was stored under (== McpServerConfig.id). */
+  serverId: string;
+  /** True when an existing connection was torn down and re-established. */
+  reconnected: boolean;
+  /** True when the freshly spawned child process received the key in its env. */
+  apiKeyInjected: boolean;
+  /** Env var name declared by the server config, if any. */
+  apiKeyName: string | null;
+  /**
+   * Effect on the server:
+   * - `connected`       — reconnected and tools discovered
+   * - `error`           — reconnected but the handshake failed
+   * - `disabled`        — config has enabled:false, nothing was spawned
+   * - `no-api-key-name` — server declares no apiKeyName, so a key cannot be injected
+   * - `not-found`       — no server config with this id
+   */
+  status: 'connected' | 'error' | 'disabled' | 'no-api-key-name' | 'not-found';
+  toolCount: number;
+  error?: string;
+}
+
 /** Tool definition as returned by a MCP server's listTools */
 export interface McpToolDefinition {
   /** Tool name as reported by the server */

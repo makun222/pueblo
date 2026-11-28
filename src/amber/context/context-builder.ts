@@ -6,11 +6,8 @@ import type { CamelAgentInput } from '../../agent/camel/camel-types.js';
 import type {
     AmberContext,
     ParsedArtifactTemplate,
-    ParsedMd,
     ParsedSkill,
-    PipelineDefinition,
-    RunContext,
-} from '../amber-types.js';
+    RunContext } from '../amber-types.js';
 import { parseAgentMdFile } from '../parsers/agent-template-parser.js';
 import { parsePipelineYamlFile } from '../pipeline.js';
 import { discoverSkills, discoverArtifactTemplates } from '../template-resolver.js';

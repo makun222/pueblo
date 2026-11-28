@@ -38,6 +38,25 @@ describe('edit tool', () => {
     expect(fs.readFileSync(filePath, 'utf8')).not.toContain('beta');
   });
 
+  it('points whole-file intent at write when oldText does not match', async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pueblo-edit-tool-miss-'));
+    tempDirs.push(tempDir);
+    const filePath = path.join(tempDir, 'sample.txt');
+    fs.writeFileSync(filePath, 'alpha\nbeta\ngamma', 'utf8');
+
+    const editTool = createEditTool();
+    const result = await editTool({
+      cwd: tempDir,
+      path: filePath,
+      oldText: 'text that is not there',
+      newText: 'delta',
+    });
+
+    expect(result.status).toBe('failed');
+    expect(result.summary).toContain('call write once with the full content');
+    expect(fs.readFileSync(filePath, 'utf8')).toBe('alpha\nbeta\ngamma');
+  });
+
   it('stages edits in a shadow copy and applies them after keep', async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pueblo-edit-tool-review-keep-'));
     tempDirs.push(tempDir);
@@ -106,7 +125,7 @@ describe('edit tool', () => {
     expect(fs.readFileSync(filePath, 'utf8')).toBe('alpha\nbeta');
   });
 
-  it('rejects empty oldText for non-empty existing files', async () => {
+  it('overwrites a non-empty existing file when oldText is empty and no line range is given', async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pueblo-edit-tool-create-conflict-'));
     tempDirs.push(tempDir);
     const filePath = path.join(tempDir, 'sample.txt');
@@ -120,9 +139,10 @@ describe('edit tool', () => {
       newText: 'alpha',
     });
 
-    expect(result.status).toBe('failed');
-    expect(result.summary).toContain('file already exists and is not empty');
-    expect(fs.readFileSync(filePath, 'utf8')).toBe('already here');
+    expect(result.status).toBe('succeeded');
+    expect(result.summary).toContain('Overwrote');
+    expect(result.summary).toContain('whole file');
+    expect(fs.readFileSync(filePath, 'utf8')).toBe('alpha');
   });
 
   it('replaces one exact match inside a specified line range', async () => {
@@ -299,10 +319,106 @@ describe('edit tool', () => {
     expect(preview.summary).toContain('- return 1;');
     expect(preview.summary).toContain('+ return 2;');
     expect(preview.detail).toContain('Scope: lines 1-3');
-    expect(preview.detail).toContain('Current file check: 1 exact match in scope');
+    expect(preview.detail).toContain('Current file check: 1 match in scope (exact)');
     expect(preview.detail).toContain('@@ lines 1-3 @@');
     expect(preview.detail).toContain('- return 1;');
     expect(preview.detail).toContain('+ return 2;');
+  });
+
+  it('falls back to whitespace-normalized matching when exact match fails', async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pueblo-edit-tool-fuzzy-'));
+    tempDirs.push(tempDir);
+    const filePath = path.join(tempDir, 'sample.ts');
+    fs.writeFileSync(filePath, [
+      'function alpha() {',
+      '    return 1;',
+      '}',
+    ].join('\n'), 'utf8');
+
+    const editTool = createEditTool();
+    const result = await editTool({
+      cwd: tempDir,
+      path: filePath,
+      oldText: '  function alpha() {\n  return 1;',
+      newText: 'function alpha() {\n  return 2;',
+    });
+
+    expect(result.status).toBe('succeeded');
+    expect(result.summary).toContain('whitespace-normalized');
+    expect(fs.readFileSync(filePath, 'utf8')).toBe([
+      'function alpha() {',
+      '  return 2;',
+      '}',
+    ].join('\n'));
+  });
+
+  it('reports that text exists outside the requested line range', async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pueblo-edit-tool-miss-scope-'));
+    tempDirs.push(tempDir);
+    const filePath = path.join(tempDir, 'sample.ts');
+    fs.writeFileSync(filePath, [
+      'line one',
+      'line two',
+      'line three',
+      'line four',
+      'const target = 42;',
+    ].join('\n'), 'utf8');
+
+    const editTool = createEditTool();
+    const result = await editTool({
+      cwd: tempDir,
+      path: filePath,
+      oldText: 'const target = 42;',
+      newText: 'const target = 43;',
+      startLine: 1,
+      endLine: 2,
+    });
+
+    expect(result.status).toBe('failed');
+    expect(result.summary).toContain('exists once at lines 5-5');
+    expect(result.summary).toContain('Re-run edit without startLine/endLine');
+  });
+
+  it('reports the closest block and first differing line on a miss', async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pueblo-edit-tool-miss-close-'));
+    tempDirs.push(tempDir);
+    const filePath = path.join(tempDir, 'sample.ts');
+    fs.writeFileSync(filePath, [
+      'const alpha = 1;',
+      'const beta = 2;',
+      'const gamma = 3;',
+    ].join('\n'), 'utf8');
+
+    const editTool = createEditTool();
+    const result = await editTool({
+      cwd: tempDir,
+      path: filePath,
+      oldText: 'const alpha = 1;\nconst beta = 9;',
+      newText: 'const beta = 4;',
+    });
+
+    expect(result.status).toBe('failed');
+    expect(result.summary).toContain('Closest block is at lines 1-2');
+    expect(result.summary).toContain('First difference at oldText line 2');
+    expect(result.summary).toContain('Read the file');
+  });
+
+  it('marks a whole-file overwrite in the approval preview', () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pueblo-edit-tool-overwrite-preview-'));
+    tempDirs.push(tempDir);
+    const filePath = path.join(tempDir, 'sample.txt');
+    fs.writeFileSync(filePath, 'existing content', 'utf8');
+
+    const preview = buildEditApprovalPreview({
+      cwd: tempDir,
+      path: filePath,
+      oldText: '',
+      newText: 'replacement',
+    });
+
+    expect(preview.detail).toContain('Scope: whole file (overwrite)');
+    expect(preview.detail).toContain('file already exists and is not empty');
+    expect(preview.summary).toContain('whole file (overwrite)');
   });
 
   it('accepts empty oldText for file creation in the provider schema', () => {

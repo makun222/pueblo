@@ -93,7 +93,7 @@ function resolveAgentTemplateStateFilePath(templatesDir: string, profileId: stri
   return path.join(templatesDir, profileId, '.template-sync.json');
 }
 
-export function parseAgentTemplate(content: string, loadedFromPath: string, fallbackId: string): AgentProfileTemplate {
+export function parseAgentTemplate(content: string, _loadedFromPath: string, fallbackId: string): AgentProfileTemplate {
   const sections = createEmptyTemplateSections();
   let currentKey: keyof ParsedTemplateSections | null = null;
 

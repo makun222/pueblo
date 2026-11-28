@@ -61,7 +61,10 @@ async function createMainWindow(): Promise<void> {
 
     // Load MCP server configuration
     const mcpConfig = await loadConfig();
-    const mcpServers = mcpConfig.servers ?? [];
+    // Mutable on purpose: this array is the in-memory source of truth behind
+    // `mcp:list-servers`. It must be reassigned whenever the config changes,
+    // otherwise the renderer keeps seeing the list captured at startup.
+    let mcpServers = mcpConfig.servers ?? [];
 
     // Initialize the MCP Client Manager singleton (starts configured servers)
     const mcpClient = new McpClientManager();
@@ -77,14 +80,27 @@ async function createMainWindow(): Promise<void> {
       mcpClient,
       () => mcpServers,
       async (newServers) => {
-        // Persist to disk and reload servers
+        // Persist to disk, then adopt the new list as the in-memory source of
+        // truth, then reconcile runtime connections. Errors are logged rather
+        // than swallowed silently, but the new list still becomes authoritative
+        // once persisted so the UI and disk never disagree.
         try {
           await saveConfig({ servers: newServers });
+        } catch (err: any) {
+          appLogger.error('[MCP] Failed to persist MCP servers:', err);
+          return;
+        }
+        mcpServers = newServers;
+        try {
           await mcpClient.restartServers(newServers);
         } catch (err: any) {
-          appLogger.error('[MCP] Failed to save/reload MCP servers:', err);
+          appLogger.error('[MCP] Failed to reload MCP servers:', err);
         }
       },
+      // Lazy on purpose: `mcpManagerWindow` is created when the user opens it,
+      // which happens after registration. Passing the current value would pin
+      // `null` and the manager window would never receive list updates.
+      () => mcpManagerWindow,
     );
 
     disposeDesktopRuntime = setupIpcHandlers(mainWindow, loopJobManager, appWindow, mcpClient, startupOptions);

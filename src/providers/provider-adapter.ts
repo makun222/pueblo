@@ -21,7 +21,15 @@ interface ProviderJsonSchemaIntegerProperty {
   readonly description?: string;
 }
 
-type ProviderJsonSchemaProperty = ProviderJsonSchemaStringProperty | ProviderJsonSchemaIntegerProperty;
+interface ProviderJsonSchemaBooleanProperty {
+  readonly type: 'boolean';
+  readonly description?: string;
+}
+
+type ProviderJsonSchemaProperty =
+  | ProviderJsonSchemaStringProperty
+  | ProviderJsonSchemaIntegerProperty
+  | ProviderJsonSchemaBooleanProperty;
 
 interface ProviderToolInputSchema {
   readonly type: 'object';
@@ -171,6 +179,58 @@ const providerLegacyWriteTextToolArgsSchema = z.object({
   text: z.string(),
 });
 
+export const providerSearchToolArgsSchema = z.object({
+  query: z.string().trim().min(1),
+  count: z.coerce.number().int().min(1).max(50).optional(),
+  ori_question: z.string().trim().min(1).optional(),
+  localization: z.string().trim().min(1).optional(),
+  need_content: z.boolean().optional(),
+});
+
+export const providerFetchToolArgsSchema = z.object({
+  url: z.string().trim().url(),
+});
+
+export const providerSearchToolInputSchema: ProviderToolInputSchema = {
+  type: 'object',
+  properties: {
+    query: {
+      type: 'string',
+      description: 'Search query for web search (1-128 characters).',
+    },
+    count: {
+      type: 'integer',
+      description: 'Number of results to return (1-50, default 10).',
+    },
+    ori_question: {
+      type: 'string',
+      description: 'The original user question that triggered this search (1-128 characters).',
+    },
+    localization: {
+      type: 'string',
+      description: 'Optional IP address used to prioritize localized search results.',
+    },
+    need_content: {
+      type: 'boolean',
+      description: 'Whether to include full page content in each result (default false).',
+    },
+  },
+  required: ['query'],
+  additionalProperties: false,
+};
+
+export const providerFetchToolInputSchema: ProviderToolInputSchema = {
+  type: 'object',
+  properties: {
+    url: {
+      type: 'string',
+      description: 'URL of the web page to fetch and convert to text.',
+    },
+  },
+  required: ['url'],
+  additionalProperties: false,
+};
+
 export type ProviderGlobToolArgs = z.infer<typeof providerGlobToolArgsSchema>;
 export type ProviderGrepToolArgs = z.infer<typeof providerGrepToolArgsSchema>;
 export type ProviderExecToolArgs = z.infer<typeof providerExecToolArgsSchema>;
@@ -180,8 +240,10 @@ export type ProviderEditToolArgs = z.infer<typeof providerEditToolArgsSchema>;
 export type ProviderWriteToolArgs = z.infer<typeof providerWriteToolArgsSchema>;
 export type ProviderUndoEditToolArgs = z.infer<typeof providerUndoEditToolArgsSchema>;
 export type ProviderMemoRecallToolArgs = z.infer<typeof providerMemoRecallToolArgsSchema>;
+export type ProviderSearchToolArgs = z.infer<typeof providerSearchToolArgsSchema>;
+export type ProviderFetchToolArgs = z.infer<typeof providerFetchToolArgsSchema>;
 
-export type ProviderToolArgs = ProviderGlobToolArgs | ProviderGrepToolArgs | ProviderExecToolArgs | ProviderShellExecToolArgs | ProviderReadToolArgs | ProviderEditToolArgs | ProviderWriteToolArgs | ProviderUndoEditToolArgs | ProviderMemoRecallToolArgs;
+export type ProviderToolArgs = ProviderGlobToolArgs | ProviderGrepToolArgs | ProviderExecToolArgs | ProviderShellExecToolArgs | ProviderReadToolArgs | ProviderEditToolArgs | ProviderWriteToolArgs | ProviderUndoEditToolArgs | ProviderMemoRecallToolArgs | ProviderSearchToolArgs | ProviderFetchToolArgs;
 export type ProviderToolArgsByName<TToolName extends ProviderToolName> =
   TToolName extends 'glob' ? ProviderGlobToolArgs :
     TToolName extends 'grep' ? ProviderGrepToolArgs :
@@ -191,6 +253,8 @@ export type ProviderToolArgsByName<TToolName extends ProviderToolName> =
             TToolName extends 'edit' ? ProviderEditToolArgs :
               TToolName extends 'undo_edit' ? ProviderUndoEditToolArgs :
                 TToolName extends 'memo_recall' ? ProviderMemoRecallToolArgs :
+                   TToolName extends 'search' ? ProviderSearchToolArgs :
+                     TToolName extends 'fetch' ? ProviderFetchToolArgs :
                   ProviderWriteToolArgs;
 export type ProviderToolCall =
   | {
@@ -237,6 +301,16 @@ export type ProviderToolCall =
       readonly toolCallId: string;
       readonly toolName: 'memo_recall';
       readonly args: ProviderMemoRecallToolArgs;
+    }
+  | {
+      readonly toolCallId: string;
+      readonly toolName: 'search';
+      readonly args: ProviderSearchToolArgs;
+    }
+  | {
+      readonly toolCallId: string;
+      readonly toolName: 'fetch';
+      readonly args: ProviderFetchToolArgs;
     };
 
 export const providerGlobToolInputSchema: ProviderToolInputSchema = {
@@ -329,7 +403,7 @@ export const providerEditToolInputSchema: ProviderToolInputSchema = {
     },
     oldText: {
       type: 'string',
-      description: 'Exact existing text to replace (must match exactly once in the target file). When startLine/endLine are provided, pass an empty string to operate on a specific line range instead of matching text. Do not pass an empty oldText without startLine/endLine to create or overwrite a file; use write to create a new file or overwrite an entire file.',
+      description: 'Exact existing text to replace; it must appear exactly once within the scope (read the file first if unsure). When startLine/endLine are provided, pass an empty string to operate on that line range instead of matching text. Passing an empty string with no startLine/endLine overwrites the entire file, creating it if absent — the same effect as write.',
     },
     newText: {
       type: 'string',
@@ -555,6 +629,26 @@ export type ProviderStepResult =
       readonly reasoningContent?: string;
       readonly usage?: ProviderUsage;
       readonly requestMetrics?: ProviderRequestMetrics;
+    }
+  | {
+      readonly type: 'tool-call';
+      readonly toolCallId: string;
+      readonly toolName: 'search';
+      readonly args: ProviderSearchToolArgs;
+      readonly rationale?: string;
+      readonly reasoningContent?: string;
+      readonly usage?: ProviderUsage;
+      readonly requestMetrics?: ProviderRequestMetrics;
+    }
+  | {
+      readonly type: 'tool-call';
+      readonly toolCallId: string;
+      readonly toolName: 'fetch';
+      readonly args: ProviderFetchToolArgs;
+      readonly rationale?: string;
+      readonly reasoningContent?: string;
+      readonly usage?: ProviderUsage;
+      readonly requestMetrics?: ProviderRequestMetrics;
     };
 
 export interface ProviderRunRequest {
@@ -669,6 +763,10 @@ export function parseProviderToolArgs<TToolName extends ProviderToolName>(
     }
     case 'undo_edit':
       return providerUndoEditToolArgsSchema.parse(rawArgs) as ProviderToolArgsByName<TToolName>;
+    case 'search':
+      return providerSearchToolArgsSchema.parse(rawArgs) as ProviderToolArgsByName<TToolName>;
+    case 'fetch':
+      return providerFetchToolArgsSchema.parse(rawArgs) as ProviderToolArgsByName<TToolName>;
     case 'memo_recall':
       return providerMemoRecallToolArgsSchema.parse(rawArgs) as ProviderToolArgsByName<TToolName>;
     default:
@@ -761,6 +859,8 @@ export function getToolExecutionPolicy(toolName: string): ToolExecutionPolicy {
     case 'grep':
     case 'read':
     case 'memo_recall':
+    case 'search':
+    case 'fetch':
       return 'free';
     default:
       // MCP tools auto-approve since the MCP server's own security model governs execution.

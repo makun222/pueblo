@@ -1,4 +1,4 @@
-import { fromJson, RepositoryBase, toJson, type RepositoryContext } from '../persistence/repository-base';
+import { RepositoryBase, type RepositoryContext } from '../persistence/repository-base';
 import { workflowInstanceSchema, type WorkflowInstance } from '../shared/schema';
 import { createWorkflowInstanceModel, type CreateWorkflowInstanceInput } from './workflow-model';
 

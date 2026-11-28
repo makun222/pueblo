@@ -9,7 +9,6 @@
  *   and `suggestion` (the final text summary).
  */
 export class CamelContext {
-  private sessionId: string;
   private goal: string;
   private budget: number;
   private consumed: number;
@@ -22,7 +21,6 @@ export class CamelContext {
   private additionalPrompts?: string[];
 
   constructor(input: CamelContextInput) {
-    this.sessionId = input.sessionId;
     this.goal = input.goal;
     this.budget = input.budget ?? 50;
     this.consumed = 0;

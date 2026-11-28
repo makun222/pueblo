@@ -71,7 +71,7 @@ export async function scanHostConfigs(homeDir: string): Promise<DiscoveryResult>
  */
 function extractServersFromHostConfig(
   config: Record<string, unknown>,
-  source: string
+  _source: string
 ): McpServerConfig[] {
   const result: McpServerConfig[] = [];
 

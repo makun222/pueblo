@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect } from 'vitest';
 import { SubAgentService } from '../subagent-service';
 import type { SubAgentToolDeps, SubAgentStatus } from '../subagent-types';
 import type { ExecuteTurnFn } from '../../camel/camel-types';
@@ -231,8 +231,8 @@ describe('SubAgentService — 并发上限与槽位释放', () => {
     const { fn } = makeExecuteTurnFn({ rounds: 0, delayMs: 5 });
     const service = new SubAgentService(makeDeps(fn), 2);
 
-    const id1 = await service.spawn('a');
-    const id2 = await service.spawn('b');
+    await service.spawn('a');
+    await service.spawn('b');
     await waitFor(() => service.activeCount === 0);
 
     const id3 = await service.spawn('c'); // 槽已释放, 不再拒绝
