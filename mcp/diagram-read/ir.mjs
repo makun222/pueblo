@@ -54,6 +54,7 @@ export const GEOMETRY_CONSTRAINT_TYPES = new Set([
   'point_on_segment',
   'point_on_circle',
   'angle_value',
+  'equal_angle',
 ]);
 
 export const TERMINAL_ROLES = new Set([
@@ -587,6 +588,11 @@ function buildGeometry(parsed, ir, region) {
     });
   });
 
+  const angleMarkById = new Map();
+  for (const mark of ir.marks) {
+    if (mark.type === 'angle') angleMarkById.set(mark.id, mark);
+  }
+
   const rawConstraints = Array.isArray(parsed.constraints)
     ? parsed.constraints
     : [];
@@ -610,11 +616,28 @@ function buildGeometry(parsed, ir, region) {
           regionId: region.id,
         }
       : undefined;
+    // Angle constraints are about angles, and a mark names one: "M1" -> its two
+    // segments. Expanding here keeps the validator's subject vocabulary to
+    // segments and preserves the two-segments-per-angle order.
+    const rawSubjects = Array.isArray(item.subjects)
+      ? item.subjects.map((s) => asString(s)).filter(Boolean)
+      : [];
+    const subjects = [];
+    for (const subject of rawSubjects) {
+      const mark = angleMarkById.get(subject);
+      if (
+        (type === 'angle_value' || type === 'equal_angle') &&
+        mark &&
+        mark.subjects.length === 2
+      ) {
+        subjects.push(...mark.subjects);
+      } else {
+        subjects.push(subject);
+      }
+    }
     ir.constraints.push({
       type,
-      subjects: Array.isArray(item.subjects)
-        ? item.subjects.map((s) => asString(s)).filter(Boolean)
-        : [],
+      subjects,
       value: finiteNumber(item.value),
       evidence,
     });

@@ -71,6 +71,32 @@ function geometry(overrides: Record<string, unknown> = {}): any {
   };
 }
 
+/** Unit square ABCD with both corner angles measurable at B and D. */
+function squareGeometry(overrides: Record<string, unknown> = {}): any {
+  return geometry({
+    points: [
+      { id: 'A', point: [0.1, 0.1] },
+      { id: 'B', point: [0.5, 0.1] },
+      { id: 'C', point: [0.5, 0.5] },
+      { id: 'D', point: [0.1, 0.5] },
+    ],
+    segments: [
+      { id: 'AB', from: 'A', to: 'B' },
+      { id: 'BC', from: 'B', to: 'C' },
+      { id: 'CD', from: 'C', to: 'D' },
+      { id: 'DA', from: 'D', to: 'A' },
+    ],
+    constraints: [
+      {
+        type: 'equal_angle',
+        subjects: ['AB', 'BC', 'CD', 'DA'],
+        evidence: { kind: 'visible_mark', markId: 'M1' },
+      },
+    ],
+    ...overrides,
+  });
+}
+
 describe('validateCircuit', () => {
   it('accepts a consistent two-loop IR', () => {
     const result = validateCircuit(circuit());
@@ -346,6 +372,89 @@ describe('validateGeometry', () => {
     expect(result.ok).toBe(false);
     expect(
       result.contradictions.some((c: any) => c.rule === 'references'),
+    ).toBe(true);
+  });
+
+  it('accepts equal_angle when both pairs measure the same angle', () => {
+    const result = validateGeometry(squareGeometry());
+    expect(result.ok).toBe(true);
+    expect(result.contradictions).toHaveLength(0);
+  });
+
+  it('fails equal_angle when the two pairs differ', () => {
+    const ir = squareGeometry();
+    // Move D so ∠CDA shrinks to ~53° while ∠ABC stays 90°.
+    ir.points[3] = { id: 'D', point: [0.1, 0.8] };
+    const result = validateGeometry(ir);
+    expect(result.ok).toBe(false);
+    expect(
+      result.contradictions.some((c: any) => c.rule === 'equal_angle'),
+    ).toBe(true);
+  });
+
+  it('reports equal_angle as unknown when a pair has no shared vertex', () => {
+    const ir = squareGeometry({
+      constraints: [
+        {
+          type: 'equal_angle',
+          subjects: ['AB', 'CD', 'BC', 'DA'],
+          evidence: { kind: 'visible_mark', markId: 'M1' },
+        },
+      ],
+    });
+    const result = validateGeometry(ir);
+    expect(result.ok).toBe(true);
+    expect(
+      result.checks.some(
+        (c: any) => c.status === 'unknown' && c.rule === 'constraint_subjects',
+      ),
+    ).toBe(true);
+  });
+
+  it('measures angle_value at the shared vertex, not as a deflection', () => {
+    // ∠ABC = 45°: AB points east from A, BC points north-west from B.
+    const ir = geometry({
+      points: [
+        { id: 'A', point: [0.1, 0.1] },
+        { id: 'B', point: [0.5, 0.1] },
+        { id: 'C', point: [0.1, 0.5] },
+      ],
+      constraints: [
+        {
+          type: 'angle_value',
+          subjects: ['AB', 'BC'],
+          value: 45,
+          evidence: { kind: 'visible_mark', markId: 'M1' },
+        },
+      ],
+    });
+    expect(validateGeometry(ir).ok).toBe(true);
+
+    ir.constraints[0].value = 135; // the deflection angle, not the interior one
+    const result = validateGeometry(ir);
+    expect(result.ok).toBe(false);
+    expect(
+      result.contradictions.some((c: any) => c.rule === 'angle_value'),
+    ).toBe(true);
+  });
+
+  it('reports angle_value with a point subject as unknown', () => {
+    const ir = geometry({
+      constraints: [
+        {
+          type: 'angle_value',
+          subjects: ['A', 'BC'],
+          value: 90,
+          evidence: { kind: 'visible_mark', markId: 'M1' },
+        },
+      ],
+    });
+    const result = validateGeometry(ir);
+    expect(result.ok).toBe(true);
+    expect(
+      result.checks.some(
+        (c: any) => c.status === 'unknown' && c.rule === 'constraint_subjects',
+      ),
     ).toBe(true);
   });
 

@@ -9,6 +9,7 @@ import { VALUE_UNITS } from './ir.mjs';
 const EPS = 1e-3;
 const POINT_TOLERANCE = 0.005;
 const LENGTH_RTOL = 0.01;
+const ANGLE_TOLERANCE_DEG = 0.5;
 
 function isObject(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -62,6 +63,36 @@ function segmentVector(segment, pointById) {
   const to = pointById.get(segment.to);
   if (!from || !to) return null;
   return vector(from, to);
+}
+
+// ∠(a, b) measured AT the vertex the two segments share, using the two far
+// endpoints. Null means "no shared vertex", which is not measurable: a
+// segment-pair angle without a vertex would silently collapse into the
+// direction angle (deflection) and report 135° for a 45° interior angle.
+function angleAtSharedVertex(a, b, pointById) {
+  let vertex = null;
+  let farA = null;
+  let farB = null;
+  if (a.from === b.from) {
+    [vertex, farA, farB] = [a.from, a.to, b.to];
+  } else if (a.from === b.to) {
+    [vertex, farA, farB] = [a.from, a.to, b.from];
+  } else if (a.to === b.from) {
+    [vertex, farA, farB] = [a.to, a.from, b.to];
+  } else if (a.to === b.to) {
+    [vertex, farA, farB] = [a.to, a.from, b.from];
+  } else {
+    return null;
+  }
+  const origin = pointById.get(vertex);
+  const pa = pointById.get(farA);
+  const pb = pointById.get(farB);
+  if (!origin || !pa || !pb) return null;
+  const va = vector(origin, pa);
+  const vb = vector(origin, pb);
+  if (norm(va) === 0 || norm(vb) === 0) return null;
+  const cosine = dot(va, vb) / (norm(va) * norm(vb));
+  return (Math.acos(Math.max(-1, Math.min(1, cosine))) * 180) / Math.PI;
 }
 
 export function validateCircuit(ir) {
@@ -981,24 +1012,70 @@ export function validateGeometry(ir) {
           check(
             'unknown',
             'constraint_subjects',
-            'angle_value needs two segments and a number',
+            'angle_value needs two segment ids and a number',
             label,
           ),
         );
         continue;
       }
-      const va = segmentVector(a, pointById);
-      const vb = segmentVector(b, pointById);
-      if (!va || !vb) continue;
-      const cosine = dot(va, vb) / (norm(va) * norm(vb));
-      const measured =
-        (Math.acos(Math.max(-1, Math.min(1, cosine))) * 180) / Math.PI;
-      if (Math.abs(measured - constraint.value) > 0.5) {
+      const measured = angleAtSharedVertex(a, b, pointById);
+      if (measured === null) {
+        checks.push(
+          check(
+            'unknown',
+            'constraint_subjects',
+            'angle_value needs two segments that share a vertex',
+            label,
+          ),
+        );
+        continue;
+      }
+      if (Math.abs(measured - constraint.value) > ANGLE_TOLERANCE_DEG) {
         checks.push(
           check(
             'fail',
             'angle_value',
             `measured ${measured.toFixed(1)}° vs stated ${constraint.value}°`,
+            label,
+          ),
+        );
+      }
+    }
+
+    if (constraint.type === 'equal_angle') {
+      const pair = [0, 1, 2, 3].map((index) =>
+        resolveSegment(subjects[index], segmentById),
+      );
+      if (pair.some((segment) => !segment)) {
+        checks.push(
+          check(
+            'unknown',
+            'constraint_subjects',
+            'equal_angle needs four segment ids [s1, s2, s3, s4]',
+            label,
+          ),
+        );
+        continue;
+      }
+      const first = angleAtSharedVertex(pair[0], pair[1], pointById);
+      const second = angleAtSharedVertex(pair[2], pair[3], pointById);
+      if (first === null || second === null) {
+        checks.push(
+          check(
+            'unknown',
+            'constraint_subjects',
+            'equal_angle needs each segment pair to share a vertex',
+            label,
+          ),
+        );
+        continue;
+      }
+      if (Math.abs(first - second) > ANGLE_TOLERANCE_DEG) {
+        checks.push(
+          check(
+            'fail',
+            'equal_angle',
+            `angles differ: ${first.toFixed(1)}° vs ${second.toFixed(1)}°`,
             label,
           ),
         );

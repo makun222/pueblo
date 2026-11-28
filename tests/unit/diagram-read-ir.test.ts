@@ -242,6 +242,40 @@ describe('buildDraftIr', () => {
     expect(ir.constraints[0].evidence).toBeUndefined();
   });
 
+  it('keeps equal_angle and expands angle mark ids to their two segments', () => {
+    const ir = build(
+      {
+        points: [
+          { id: 'A', point: [0.1, 0.1] },
+          { id: 'B', point: [0.5, 0.1] },
+          { id: 'C', point: [0.5, 0.5] },
+          { id: 'D', point: [0.1, 0.5] },
+        ],
+        segments: [
+          { id: 'AB', from: 'A', to: 'B' },
+          { id: 'BC', from: 'B', to: 'C' },
+          { id: 'CD', from: 'C', to: 'D' },
+          { id: 'DA', from: 'D', to: 'A' },
+        ],
+        marks: [
+          { id: 'M1', type: 'angle', at: [0.5, 0.15], subjects: ['AB', 'BC'] },
+          { id: 'M2', type: 'angle', at: [0.15, 0.5], subjects: ['CD', 'DA'] },
+        ],
+        constraints: [{ type: 'equal_angle', subjects: ['M1', 'M2'] }],
+      },
+      FULL,
+      'geometry',
+    );
+
+    expect(ir.constraints[0].type).toBe('equal_angle');
+    expect(ir.constraints[0].subjects).toEqual(['AB', 'BC', 'CD', 'DA']);
+    expect(
+      ir.unknowns.some((u: any) =>
+        String(u.reason).includes('unrecognised geometry constraint'),
+      ),
+    ).toBe(false);
+  });
+
   it('rejects an unsupported kind', () => {
     expect(() => build({}, FULL, 'chart')).toThrowError(
       /unsupported diagram kind/,
