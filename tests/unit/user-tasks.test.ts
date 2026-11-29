@@ -4,14 +4,16 @@ import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   buildTaskPrompt,
+  resolveTaskReference,
+  type UserTask,
+} from '../../src/desktop/shared/user-tasks';
+import {
   createUserTask,
   deleteUserTask,
   readUserTasks,
-  resolveTaskReference,
   resolveUserTasksStoragePath,
   updateUserTask,
-  type UserTask,
-} from '../../src/desktop/shared/user-tasks';
+} from '../../src/desktop/main/user-tasks-store';
 
 let tempDir: string;
 let storagePath: string;

@@ -54,9 +54,8 @@ import {
   readUserTasks,
   resolveUserTasksStoragePath,
   updateUserTask,
-  type UserTaskDraft,
-  type UserTaskUpdate,
-} from '../shared/user-tasks';
+} from './user-tasks-store';
+import type { UserTaskDraft, UserTaskUpdate } from '../shared/user-tasks';
 
 const OUTPUT_CHANNEL = 'output';
 const TAB_OUTPUT_CHANNEL = 'desktop-tab-output';
