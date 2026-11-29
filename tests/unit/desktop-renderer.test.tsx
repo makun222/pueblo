@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../../src/desktop/renderer/App';
 import type { AgentSessionSummary, InputAttachmentManifest, MemoryRecord, ProviderProfile, RendererOutputBlock, Session } from '../../src/shared/schema';
+import type { UserTask } from '../../src/desktop/shared/user-tasks';
 
 let outputListener: ((event: unknown, data: RendererOutputBlock) => void) | null = null;
 let submitInputMock: ReturnType<typeof vi.fn>;
@@ -57,6 +58,24 @@ const activeWorkflowStatus = {
   status: 'round-active' as const,
   activeRoundNumber: 2,
 };
+
+function makeUserTask(overrides: Partial<UserTask> = {}): UserTask {
+  return {
+    id: 'T-001',
+    title: 'Refresh sidebar UX',
+    detail: '',
+    doneCriteria: '',
+    status: 'todo',
+    priority: 'normal',
+    workspace: null,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+    completedAt: null,
+    lastRunAt: null,
+    lastSessionId: null,
+    ...overrides,
+  };
+}
 
 function toSessionSummary(session: Session): AgentSessionSummary {
   const lastMessage = [...session.messageHistory]
@@ -229,6 +248,10 @@ beforeEach(() => {
         },
         workflow: inactiveWorkflowStatus,
       }),
+      tasksList: vi.fn().mockResolvedValue([]),
+      tasksCreate: vi.fn(),
+      tasksUpdate: vi.fn(),
+      tasksDelete: vi.fn(),
       getToolApprovalState: getToolApprovalStateMock,
       getTalkState: getTalkStateMock,
       respondToolApproval: respondToolApprovalMock,
@@ -409,7 +432,7 @@ describe('Desktop Renderer', () => {
     render(createElement(App));
 
     expect(await screen.findByLabelText('workspace-tool-approval-sidebar')).toBeTruthy();
-    expect(screen.getByLabelText('workspace-todo-sidebar')).toBeTruthy();
+    expect(screen.getByLabelText('workspace-task-sidebar')).toBeTruthy();
     expect(screen.queryByLabelText('workspace-session-sidebar')).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: 'Show session sidebar' }));
@@ -423,171 +446,85 @@ describe('Desktop Renderer', () => {
     await waitFor(() => {
       expect(screen.queryByLabelText('workspace-session-sidebar')).toBeNull();
       expect(screen.getByLabelText('workspace-tool-approval-sidebar')).toBeTruthy();
-      expect(screen.getByLabelText('workspace-todo-sidebar')).toBeTruthy();
+      expect(screen.getByLabelText('workspace-task-sidebar')).toBeTruthy();
     });
   });
 
-  it('toggles the tool approval and todo sidebars independently', async () => {
+  it('toggles the tool approval and task sidebars independently', async () => {
     render(createElement(App));
 
     expect(await screen.findByLabelText('workspace-tool-approval-sidebar')).toBeTruthy();
-    expect(screen.getByLabelText('workspace-todo-sidebar')).toBeTruthy();
+    expect(screen.getByLabelText('workspace-task-sidebar')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: 'Hide tool approval sidebar' }));
 
     await waitFor(() => {
       expect(screen.queryByLabelText('workspace-tool-approval-sidebar')).toBeNull();
-      expect(screen.getByLabelText('workspace-todo-sidebar')).toBeTruthy();
+      expect(screen.getByLabelText('workspace-task-sidebar')).toBeTruthy();
     });
 
-    fireEvent.click(screen.getByRole('button', { name: 'Hide todo sidebar' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Hide task sidebar' }));
 
     await waitFor(() => {
-      expect(screen.queryByLabelText('workspace-todo-sidebar')).toBeNull();
+      expect(screen.queryByLabelText('workspace-task-sidebar')).toBeNull();
       expect(screen.getByRole('button', { name: 'Show tool approval sidebar' })).toBeTruthy();
-      expect(screen.getByRole('button', { name: 'Show todo sidebar' })).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Show task sidebar' })).toBeTruthy();
     });
   });
 
-  it('shows the latest todo memory in the lower sidebar section', async () => {
-    window.electronAPI.getRuntimeStatus = vi.fn().mockResolvedValue({
-      providerId: 'github-copilot',
-      providerName: 'GitHub Copilot',
-      agentProfileId: 'code-master',
-      agentProfileName: 'Code Master',
-      agentInstanceId: 'agent-1',
-      modelId: 'copilot-chat',
-      modelName: 'GPT-5.4',
-      activeSessionId: 'session-1',
-      contextCount: {
-        estimatedTokens: 12,
-        contextWindowLimit: 32000,
-        utilizationRatio: 0.0004,
-        messageCount: 0,
-        selectedPromptCount: 0,
-        selectedMemoryCount: 0,
-        derivedMemoryCount: 0,
-        breakdown: {
-          systemPromptTokens: 9,
-          userInputTokens: 2,
-          toolResultTokens: 1,
-        },
-      },
-      modelMessageCount: 0,
-      modelMessageCharCount: 0,
-      selectedPromptCount: 0,
-      selectedMemoryCount: 0,
-      availableProviders,
-      backgroundSummaryStatus: {
-        state: 'idle',
-        activeSummarySessionId: null,
-        lastSummaryAt: null,
-        lastSummaryMemoryId: null,
-      },
-      workflow: activeWorkflowStatus,
-    });
-
-    const memories: MemoryRecord[] = [
-      {
-        id: 'memory-todo-older',
-        type: 'short-term',
-        memoryKind: 'workflow',
-        title: 'Todo Round 1: Older list',
-        content: 'workflowId: wf-1\nworkflowType: pueblo-plan\nroundNumber: 1\ntasks:\n- T0: Older task',
-        scope: 'session',
-        status: 'active',
-        tags: ['workflow', 'todo'],
-        parentId: null,
-        derivationType: 'manual',
-        summaryDepth: 0,
-        weight: 1,
-        lastAccessedAt: '2026-05-03T00:00:00.000Z',
-        sourceSessionId: 'session-1',
-        createdAt: '2026-05-03T00:00:00.000Z',
-        updatedAt: '2026-05-03T00:00:00.000Z',
-      },
-      {
-        id: 'memory-todo-latest',
-        type: 'short-term',
-        memoryKind: 'workflow',
-        title: 'Todo Round 2: Latest list',
-        content: 'workflowId: wf-1\nworkflowType: pueblo-plan\nroundNumber: 2\ntasks:\n- T1: Newer task',
-        scope: 'session',
-        status: 'active',
-        tags: ['workflow', 'todo'],
-        parentId: null,
-        derivationType: 'manual',
-        summaryDepth: 0,
-        weight: 1,
-        lastAccessedAt: '2026-05-04T00:00:00.000Z',
-        sourceSessionId: 'session-1',
-        createdAt: '2026-05-04T00:00:00.000Z',
-        updatedAt: '2026-05-04T00:00:00.000Z',
-      },
-    ];
-    listSessionMemoriesMock.mockResolvedValue(memories);
+  it('loads the persisted task list into the tasks sidebar', async () => {
+    window.electronAPI.tasksList = vi.fn().mockResolvedValue([makeUserTask()]);
 
     render(createElement(App));
 
-    expect(await screen.findByLabelText('workspace-todo-sidebar')).toBeTruthy();
-    expect(await screen.findByText('Todo Round 2: Latest list')).toBeTruthy();
-    expect(screen.getByText('Newer task')).toBeTruthy();
-    expect(screen.queryByText('Older task')).toBeNull();
+    expect(await screen.findByLabelText('workspace-task-sidebar')).toBeTruthy();
+    expect(await screen.findByText('Refresh sidebar UX')).toBeTruthy();
+    expect(screen.getByText('T-001')).toBeTruthy();
+    expect(screen.getByLabelText('Run task T-001')).toBeTruthy();
   });
 
-  it('treats stale todo memory as historical and offers recovery actions', async () => {
-    const createdAt = new Date().toISOString();
-    const todoMemory: MemoryRecord = {
-      id: 'memory-todo-stale',
-      type: 'short-term',
-      memoryKind: 'workflow',
-      title: 'Todo Round 2: Refresh sidebar UX',
-      content: [
-        'workflowId: workflow-1',
-        'workflowType: pueblo-plan',
-        'roundNumber: 2',
-        'tasks:',
-        '- T1: Merge tool approvals into sidebar',
-        '- T2: Show todo items below approval list',
-      ].join('\n'),
-      scope: 'session',
-      status: 'active',
-      tags: ['workflow', 'todo', 'workflow:pueblo-plan'],
-      parentId: null,
-      derivationType: 'manual',
-      summaryDepth: 0,
-      weight: 1,
-      lastAccessedAt: createdAt,
-      sourceSessionId: 'session-1',
-      createdAt,
-      updatedAt: createdAt,
-    };
-
-    listSessionMemoriesMock.mockResolvedValue([todoMemory]);
+  it('submits the task brief and marks the task running when the user clicks Run', async () => {
+    const task = makeUserTask({ detail: 'Replace the stale workflow sidebar.' });
+    const tasksUpdateMock = vi.fn().mockResolvedValue(task);
+    window.electronAPI.tasksList = vi.fn().mockResolvedValue([task]);
+    window.electronAPI.tasksUpdate = tasksUpdateMock;
 
     render(createElement(App));
 
-    expect(await screen.findByText('No active workflow is running. These tasks come from a historical workflow todo memory and are not currently scheduled.')).toBeTruthy();
-    expect(screen.getByText('Merge tool approvals into sidebar')).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Re-dispatch Tasks' })).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Clear Stale Workflow' })).toBeTruthy();
-
-    fireEvent.click(screen.getByRole('button', { name: 'Re-dispatch Tasks' }));
+    await screen.findByText('Refresh sidebar UX');
+    fireEvent.click(screen.getByLabelText('Run task T-001'));
 
     await waitFor(() => {
-      expect(submitInputMock).toHaveBeenCalledWith(expect.objectContaining({
-        inputText: expect.stringMatching(/^\/workflow /),
-      }));
+      expect(submitInputMock).toHaveBeenCalled();
+      const submitted = submitInputMock.mock.calls[0][0];
+      expect(submitted.inputText).toContain('Refresh sidebar UX');
     });
 
-    fireEvent.click(screen.getByRole('button', { name: 'Clear Stale Workflow' }));
-
     await waitFor(() => {
-      expect(submitInputMock).toHaveBeenCalledWith(expect.objectContaining({
-        inputText: '/workflow-clear-stale workflow-1',
-      }));
+      expect(tasksUpdateMock).toHaveBeenCalledWith(
+        expect.objectContaining({ id: 'T-001', status: 'doing' }),
+      );
     });
   });
+
+  it('persists a new task from the inline form', async () => {
+    const tasksCreateMock = vi.fn().mockResolvedValue(makeUserTask({ id: 'T-002', title: 'Write release notes' }));
+    window.electronAPI.tasksList = vi.fn().mockResolvedValue([]);
+    window.electronAPI.tasksCreate = tasksCreateMock;
+
+    render(createElement(App));
+
+    fireEvent.click(await screen.findByRole('button', { name: 'New task' }));
+    fireEvent.change(screen.getByLabelText('Task title'), { target: { value: 'Write release notes' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Add task' }));
+
+    await waitFor(() => {
+      expect(tasksCreateMock).toHaveBeenCalledWith(
+        expect.objectContaining({ title: 'Write release notes' }),
+      );
+    });
+  });
+
 
   it('should render distinct input and output regions with a pueblo prompt label', async () => {
     render(createElement(App));
@@ -819,7 +756,7 @@ describe('Desktop Renderer', () => {
     expect(screen.queryByText((content, element) => element?.classList.contains('exec-command-row-output') ? content.includes('package.json') : false)).toBeNull();
   });
 
-  it('renders the sidebar approval queue and current todo list', async () => {
+  it('renders the sidebar approval queue alongside the task list', async () => {
     window.electronAPI.getRuntimeStatus = vi.fn().mockResolvedValue({
       providerId: 'github-copilot',
       providerName: 'GitHub Copilot',
@@ -858,33 +795,7 @@ describe('Desktop Renderer', () => {
     });
 
     const createdAt = new Date().toISOString();
-    const todoMemory: MemoryRecord = {
-      id: 'memory-todo-1',
-      type: 'short-term',
-      memoryKind: 'workflow',
-      title: 'Todo Round 2: Refresh sidebar UX',
-      content: [
-        'workflowId: workflow-1',
-        'workflowType: pueblo-plan',
-        'roundNumber: 2',
-        'tasks:',
-        '- T1: Merge tool approvals into sidebar',
-        '- T2: Show todo items below approval list',
-      ].join('\n'),
-      scope: 'session',
-      status: 'active',
-      tags: ['workflow', 'todo', 'workflow:pueblo-plan'],
-      parentId: null,
-      derivationType: 'manual',
-      summaryDepth: 0,
-      weight: 1,
-      lastAccessedAt: createdAt,
-      sourceSessionId: 'session-1',
-      createdAt,
-      updatedAt: createdAt,
-    };
 
-    listSessionMemoriesMock.mockResolvedValue([todoMemory]);
     getToolApprovalStateMock.mockResolvedValue({
       activeBatch: {
         id: 'batch-1',
@@ -923,7 +834,7 @@ describe('Desktop Renderer', () => {
     render(createElement(App));
 
     expect(await screen.findByLabelText('workspace-tool-approval-sidebar')).toBeTruthy();
-    expect(screen.getByLabelText('workspace-todo-sidebar')).toBeTruthy();
+    expect(screen.getByLabelText('workspace-task-sidebar')).toBeTruthy();
     expect(await screen.findByText('Queued Calls')).toBeTruthy();
     expect(screen.getByText('Commands')).toBeTruthy();
     expect(screen.getByText('File Edits')).toBeTruthy();

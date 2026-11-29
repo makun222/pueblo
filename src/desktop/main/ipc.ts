@@ -48,6 +48,15 @@ import {
   type InstantNoteDraft,
   type InstantNoteRecord,
 } from '../shared/instant-notes';
+import {
+  createUserTask,
+  deleteUserTask,
+  readUserTasks,
+  resolveUserTasksStoragePath,
+  updateUserTask,
+  type UserTaskDraft,
+  type UserTaskUpdate,
+} from '../shared/user-tasks';
 
 const OUTPUT_CHANNEL = 'output';
 const TAB_OUTPUT_CHANNEL = 'desktop-tab-output';
@@ -82,6 +91,10 @@ const DESKTOP_IPC_CHANNELS = [
   'notes:update',
   'notes:delete',
   'notes:queue-next-turn',
+  'tasks:list',
+  'tasks:create',
+  'tasks:update',
+  'tasks:delete',
   'notes:queue-subagent',
   'notes:queue-new-agent',
   'select-input-files',
@@ -105,6 +118,7 @@ export function setupIpcHandlers(
 ): () => void {
   const config = loadAppConfig();
   const instantNotesStoragePath = resolveInstantNotesStoragePath(app.getPath('userData'));
+  const userTasksStoragePath = resolveUserTasksStoragePath(app.getPath('userData'));
   const queuedNextTurnNotes: InstantNoteRecord[] = [];
   let currentDefaultTabId: string | null = null;
   let talkTabId: string | null = null;
@@ -409,6 +423,11 @@ export function setupIpcHandlers(
     queued: false,
     message: '新 agent 入口已预留，暂未实现。',
   }));
+
+  ipcMain.handle('tasks:list', async () => readUserTasks(userTasksStoragePath));
+  ipcMain.handle('tasks:create', async (_event, draft: UserTaskDraft) => createUserTask(userTasksStoragePath, draft));
+  ipcMain.handle('tasks:update', async (_event, update: UserTaskUpdate) => updateUserTask(userTasksStoragePath, update));
+  ipcMain.handle('tasks:delete', async (_event, taskId: string) => deleteUserTask(userTasksStoragePath, taskId));
 
   ipcMain.handle('select-input-files', async (_event, input: string | null | DesktopTabInputFilesRequest) => {
     const request = normalizeInputFilesRequest(input);

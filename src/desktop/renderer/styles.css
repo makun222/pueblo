@@ -1142,12 +1142,6 @@ select {
   box-shadow: none;
 }
 
-.workspace-sidebar-todo {
-  background:
-    linear-gradient(180deg, rgba(var(--glass-rgb), 0.68), rgba(var(--glass-rgb), 0.86)),
-    var(--surface-panel);
-}
-
 .workflow-sidebar-panel {
   min-height: 100%;
   display: flex;
@@ -1162,8 +1156,7 @@ select {
 }
 
 .workflow-sidebar-header,
-.tool-approval-row-line,
-.todo-item {
+.tool-approval-row-line {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1209,8 +1202,7 @@ select {
   color: var(--ink-soft);
 }
 
-.workflow-sidebar-badge,
-.todo-item-id {
+.workflow-sidebar-badge {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1226,8 +1218,7 @@ select {
 }
 
 .workflow-sidebar-copy,
-.workflow-sidebar-meta,
-.todo-item-title {
+.workflow-sidebar-meta {
   margin: 0;
   font-size: 13px;
   line-height: 1.6;
@@ -1239,8 +1230,7 @@ select {
   color: var(--ink-soft);
 }
 
-.tool-approval-list,
-.todo-list {
+.tool-approval-list {
   min-height: 0;
   overflow-y: auto;
   display: flex;
@@ -1254,16 +1244,14 @@ select {
   gap: 10px;
 }
 
-.tool-approval-row,
-.todo-item {
+.tool-approval-row {
   padding: 10px 0;
   border: none;
   border-radius: 0;
   background: rgba(var(--glass-rgb), 0.62);
 }
 
-.tool-approval-list > * + *,
-.todo-list > * + * {
+.tool-approval-list > * + * {
   border-top: 1px solid var(--line-soft);
 }
 
@@ -1360,16 +1348,6 @@ select {
   text-decoration: underline;
 }
 
-.todo-sidebar-actions {
-  display: flex;
-  flex-direction: column;
-  gap: 0;
-}
-
-.todo-sidebar-actions > * + * {
-  margin-top: 10px;
-}
-
 .tool-approval-actions .tool-approval-action-button {
   flex: 0 0 20%;
   width: 20%;
@@ -1399,12 +1377,6 @@ select {
   cursor: default;
   box-shadow: none;
   transform: none;
-}
-
-.todo-sidebar-actions .provider-config-primary,
-.todo-sidebar-actions .provider-config-secondary {
-  width: 100%;
-  justify-content: center;
 }
 
 .tool-approval-allow-button {
@@ -1437,18 +1409,6 @@ select {
   box-shadow: none;
 }
 
-.todo-item {
-  align-items: flex-start;
-}
-
-.todo-item-id {
-  flex-shrink: 0;
-}
-
-.todo-item-title {
-  color: var(--ink-strong);
-}
-
 .workspace-sidebar .session-panel-copy,
 .workspace-sidebar .session-panel-empty,
 .workspace-sidebar .session-panel-error,
@@ -1456,7 +1416,6 @@ select {
 .workspace-sidebar .session-card-preview,
 .workspace-sidebar .workflow-sidebar-copy,
 .workspace-sidebar .workflow-sidebar-meta,
-.workspace-sidebar .todo-item-title,
 .workspace-sidebar .tool-approval-primary,
 .workspace-sidebar .workflow-sidebar-header h2,
 .workspace-sidebar .workflow-sidebar-section-header h3,

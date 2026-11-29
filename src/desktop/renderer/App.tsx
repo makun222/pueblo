@@ -35,6 +35,14 @@ import './styles.css';
 import { McpManager } from './mcp-manager';
 import puebloAvatarUrl from '../../shared/resources/e80433aa7a48c8ee1c8b59382d1a1a7e.jpg';
 import { resolveAgentAvatarSrc } from './agent-avatars';
+import { TasksSidebar } from './TasksSidebar';
+import {
+  buildTaskPrompt,
+  resolveTaskReference,
+  type UserTask,
+  type UserTaskDraft,
+  type UserTaskUpdate,
+} from '../shared/user-tasks';
 
 const THINKING_PLACEHOLDER = 'Thinking through the next step...';
 const STREAM_CHUNK_SIZE = 24;
@@ -58,11 +66,6 @@ const EMPTY_TALK_STATE: DesktopTalkState = {
   incomingRequest: null,
   activeConversation: null,
 };
-
-interface WorkflowTodoItem {
-  readonly id: string;
-  readonly title: string;
-}
 
 interface UserTranscriptEntry {
   readonly id: string;
@@ -231,6 +234,10 @@ declare global {
       mcpListCredentials: () => Promise<string[]>;
       mcpSaveCredential: (serverId: string, value: string) => Promise<McpCredentialSaveResult>;
       mcpDeleteCredential: (serverId: string) => Promise<McpCredentialSaveResult>;
+      tasksList: () => Promise<UserTask[]>;
+      tasksCreate: (draft: UserTaskDraft) => Promise<UserTask>;
+      tasksUpdate: (update: UserTaskUpdate) => Promise<UserTask>;
+      tasksDelete: (taskId: string) => Promise<UserTask[]>;
       /**
        * Main -> renderer broadcast after every MCP server mutation. The embedded
        * `McpManager` panel subscribes to it; App itself holds no server list.
@@ -269,7 +276,19 @@ export function App() {
   const [isSessionSidebarOpen, setIsSessionSidebarOpen] = useState(false);
   const [isFileExplorerOpen, setIsFileExplorerOpen] = useState(true);
   const [isToolApprovalSidebarOpen, setIsToolApprovalSidebarOpen] = useState(true);
-  const [isTodoSidebarOpen, setIsTodoSidebarOpen] = useState(true);
+  const [isTaskSidebarOpen, setIsTaskSidebarOpen] = useState(true);
+  const [tasks, setTasks] = useState<UserTask[]>([]);
+  const refreshTasks = async () => {
+    try {
+      setTasks(await window.electronAPI.tasksList());
+    } catch {
+      // Keep the last known list if the storage read fails.
+    }
+  };
+
+  useEffect(() => {
+    void refreshTasks();
+  }, []);
   const [isSessionRailCollapsed, setIsSessionRailCollapsed] = useState(false);
   const [theme, setTheme] = useState<'legacy' | 'pueblo' | 'dark'>(() => {
     if (typeof window === 'undefined') {
@@ -321,7 +340,6 @@ export function App() {
   const [sessionPanelError, setSessionPanelError] = useState<string | null>(null);
   const [sessionInspectorSession, setSessionInspectorSession] = useState<AgentSessionSummary | null>(null);
   const [sessionInspectorMemories, setSessionInspectorMemories] = useState<MemoryRecord[]>([]);
-  const [activeSessionMemories, setActiveSessionMemories] = useState<MemoryRecord[]>([]);
   const [toolApprovalState, setToolApprovalState] = useState<DesktopToolApprovalState>(EMPTY_TOOL_APPROVAL_STATE);
   const [talkState, setTalkState] = useState<DesktopTalkState>(EMPTY_TALK_STATE);
   const [selectedToolApprovalIds, setSelectedToolApprovalIds] = useState<string[]>([]);
@@ -379,25 +397,10 @@ export function App() {
     }
   };
 
-  const refreshActiveSessionMemories = async (sessionId: string | null, tabId = activeTabIdRef.current) => {
-    if (!sessionId) {
-      setActiveSessionMemories([]);
-      return;
-    }
-
-    try {
-      const memories = await window.electronAPI.listSessionMemories(tabId ? { tabId, sessionId } : sessionId);
-      setActiveSessionMemories(memories);
-    } catch {
-      setActiveSessionMemories([]);
-    }
-  };
-
   useEffect(() => {
     const loadTab = (tabId: string | null) => void window.electronAPI.getRuntimeStatus(tabId ?? undefined).then((status) => {
       setRuntimeStatus(status);
       void refreshAgentSessions(status, { hydrateCurrentSession: true }, tabId);
-      void refreshActiveSessionMemories(status.activeSessionId, tabId);
     }).catch(() => {
       setRuntimeStatus(EMPTY_RUNTIME_STATUS);
     });
@@ -747,7 +750,6 @@ export function App() {
       setAgentSessions([]);
       setSelectedSidebarSessionId(null);
       setSessionPanelError(null);
-      setActiveSessionMemories([]);
       if (options.hydrateCurrentSession) {
         hydrateSessionTranscript(null);
       }
@@ -990,7 +992,6 @@ export function App() {
       }
       if (requestTabId === activeTabIdRef.current) {
         void refreshAgentSessions(response.runtimeStatus, { hydrateCurrentSession: shouldHydrateCurrentSession }, requestTabId);
-        void refreshActiveSessionMemories(response.runtimeStatus.activeSessionId, requestTabId);
       }
       return response;
     } catch (error) {
@@ -1070,12 +1071,53 @@ export function App() {
     el.style.height = `${Math.min(el.scrollHeight, MAX_INPUT_HEIGHT)}px`;
   }, [input]);
 
+  const handleRunTask = async (task: UserTask) => {
+    setInput('');
+    setActionInputHint(null);
+    const response = await executeInput(buildTaskPrompt(task), { recordUserEntry: true });
+    if (!response) {
+      setActionInputHint('Start an agent session before running a task.');
+      return;
+    }
+
+    await window.electronAPI.tasksUpdate({
+      id: task.id,
+      status: 'doing',
+      lastSessionId: runtimeStatusRef.current.activeSessionId ?? null,
+    });
+    await refreshTasks();
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const submittedInput = input;
     const trimmedInput = submittedInput.trim();
 
     if (!trimmedInput || needsAgentSelection || isSubmitting) {
+      return;
+    }
+
+    const taskCommand = /^\/task\s+(.+)$/i.exec(trimmedInput);
+    if (taskCommand) {
+      const resolution = resolveTaskReference(tasks, taskCommand[1]);
+      if ('error' in resolution) {
+        const candidateText = resolution.candidates.map((task) => `${task.id} ${task.title}`).join(' | ');
+        setActionInputHint(
+          resolution.error === 'ambiguous'
+            ? `Multiple tasks match. Use a task id: ${candidateText}`
+            : 'No task matched that id or title. Create one in the Tasks sidebar first.',
+        );
+        return;
+      }
+
+      if (resolution.task.status === 'done') {
+        setActionInputHint(`${resolution.task.id} is already done. Reopen it in the Tasks sidebar to run again.`);
+        return;
+      }
+
+      setActionInputHint(null);
+      setInput('');
+      await handleRunTask(resolution.task);
       return;
     }
 
@@ -1125,7 +1167,6 @@ export function App() {
       setInput('');
       setRuntimeStatus(nextRuntimeStatus);
       await refreshAgentSessions(nextRuntimeStatus, { hydrateCurrentSession: true }, activeTabIdRef.current);
-      await refreshActiveSessionMemories(nextRuntimeStatus.activeSessionId, activeTabIdRef.current);
       setIsAgentPickerOpen(false);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Failed to start agent session.';
@@ -1165,7 +1206,6 @@ export function App() {
       setWorkspaceDraft(status.workspace ?? '');
       setToolApprovalState(approvalState);
       await refreshAgentSessions(status, { hydrateCurrentSession: true }, tabId);
-      await refreshActiveSessionMemories(status.activeSessionId, tabId);
     } catch (error) {
       setStartupError(error instanceof Error ? error.message : 'Failed to activate agent tab.');
     }
@@ -1312,7 +1352,6 @@ export function App() {
       setSelectedSidebarSessionId(response.session?.id ?? response.runtimeStatus.activeSessionId);
       hydrateSessionTranscript(response.session);
       await refreshAgentSessions(response.runtimeStatus);
-      await refreshActiveSessionMemories(response.runtimeStatus.activeSessionId);
       handleCloseSessionInspector();
     } catch (error) {
       setSessionInspectorError(error instanceof Error ? error.message : 'Failed to switch session.');
@@ -1565,11 +1604,6 @@ export function App() {
   const activeFileReview = toolApprovalState.activeFileReview;
   const activeTalkConversation = talkState.activeConversation;
   const activeTalkContinuationPrompt = activeTalkConversation?.continuationPrompt ?? null;
-  const hasActiveWorkflow = runtimeStatus.workflow?.hasActiveWorkflow ?? false;
-  const todoMemory = selectSelectedTodoMemory(activeSessionMemories, activeSessionDetails?.selectedMemoryIds ?? [], hasActiveWorkflow);
-  const todoItems = parseTodoMemoryItems(todoMemory);
-  const staleTodoMemory = !hasActiveWorkflow ? selectLatestTodoMemory(activeSessionMemories) : null;
-  const staleTodoItems = parseTodoMemoryItems(staleTodoMemory);
 
   useEffect(() => {
     if (!showProviderConfig || providerConfigMode !== 'generic-openai') {
@@ -1615,7 +1649,7 @@ export function App() {
     'minmax(0, 1fr)',
     ...(isSessionSidebarOpen ? ['minmax(280px, 24vw)'] : []),
     ...(isToolApprovalSidebarOpen ? [`minmax(${TOOL_APPROVAL_SIDEBAR_MIN_WIDTH}px, ${toolApprovalSidebarWidth}px)`] : []),
-    ...(isTodoSidebarOpen ? ['minmax(260px, 21vw)'] : []),
+    ...(isTaskSidebarOpen ? ['minmax(260px, 21vw)'] : []),
   ].join(' ');
   const effectiveSelectedToolApprovalIds = activeToolApprovalBatch && !hasEditedToolApprovalSelection
     ? activeToolApprovalBatch.requests.map((request) => request.id)
@@ -1729,27 +1763,6 @@ export function App() {
     }
   };
 
-  const handleRequeueStaleTodo = async () => {
-    if (!staleTodoMemory || isSubmitting) {
-      return;
-    }
-
-    await executeInput(`/workflow ${buildWorkflowGoalFromTodo(staleTodoMemory, staleTodoItems)}`, { recordUserEntry: true });
-  };
-
-  const handleClearStaleTodo = async () => {
-    if (!staleTodoMemory || isSubmitting) {
-      return;
-    }
-
-    const workflowId = extractWorkflowIdFromMemory(staleTodoMemory);
-    const command = workflowId
-      ? `/workflow-clear-stale ${workflowId}`
-      : '/workflow-clear-stale';
-
-    await executeInput(command, { recordUserEntry: true });
-  };
-
   const handleStartToolApprovalSidebarResize = (event: React.MouseEvent<HTMLElement>) => {
     event.preventDefault();
     setIsResizingToolApprovalSidebar(true);
@@ -1821,10 +1834,10 @@ export function App() {
           <button
             type="button"
             className="app-toolbar-icon"
-            aria-label={isTodoSidebarOpen ? 'Hide todo sidebar' : 'Show todo sidebar'}
-            aria-pressed={isTodoSidebarOpen}
+            aria-label={isTaskSidebarOpen ? 'Hide task sidebar' : 'Show task sidebar'}
+            aria-pressed={isTaskSidebarOpen}
             onClick={() => {
-              setIsTodoSidebarOpen((current) => !current);
+              setIsTaskSidebarOpen((current) => !current);
             }}
           >
             <ToolbarIcon name="todo" theme={theme} />
@@ -2161,22 +2174,15 @@ export function App() {
               })}
             </aside>
           ) : null}
-          {isTodoSidebarOpen ? (
-            <aside className="workspace-sidebar workspace-sidebar-todo" aria-label="workspace-todo-sidebar">
-              {renderTodoSidebar({
-                todoMemory,
-                todoItems,
-                hasActiveWorkflow,
-                staleTodoMemory,
-                staleTodoItems,
-                isSubmitting,
-                onRequeueStaleTodo: () => {
-                  void handleRequeueStaleTodo();
-                },
-                onClearStaleTodo: () => {
-                  void handleClearStaleTodo();
-                },
-              })}
+          {isTaskSidebarOpen ? (
+            <aside className="workspace-sidebar workspace-sidebar-tasks" aria-label="workspace-task-sidebar">
+              <TasksSidebar
+                tasks={tasks}
+                workspace={runtimeStatus.workspace ?? null}
+                isSubmitting={isSubmitting}
+                onRun={handleRunTask}
+                onReload={refreshTasks}
+              />
             </aside>
           ) : null}
         </div>
@@ -3009,87 +3015,6 @@ function getToolApprovalPrimaryDisplayText(request: DesktopToolApprovalBatch['re
 
   const trimmed = request.primaryText.trim();
   return trimmed.length > 0 ? trimmed : request.targetLabel;
-}
-
-function renderTodoSidebar(args: {
-  todoMemory: MemoryRecord | null;
-  todoItems: WorkflowTodoItem[];
-  hasActiveWorkflow: boolean;
-  staleTodoMemory: MemoryRecord | null;
-  staleTodoItems: WorkflowTodoItem[];
-  isSubmitting: boolean;
-  onRequeueStaleTodo: () => void;
-  onClearStaleTodo: () => void;
-}) {
-  const visibleTodoCount = args.hasActiveWorkflow ? args.todoItems.length : args.staleTodoItems.length;
-
-  return (
-    <section className="workflow-sidebar-panel">
-      <header className="workflow-sidebar-header">
-        <div className="workflow-sidebar-header-main">
-          <p className="workflow-sidebar-eyebrow">Todo</p>
-          <h2>{args.hasActiveWorkflow ? 'Current Tasks' : 'Historical Tasks'}</h2>
-        </div>
-        {visibleTodoCount > 0 ? <span className="workflow-sidebar-badge">{visibleTodoCount}</span> : null}
-      </header>
-      {args.todoMemory ? (
-        <>
-          <p className="workflow-sidebar-copy">{args.todoMemory.title}</p>
-          <p className="workflow-sidebar-meta">Updated {formatTimestamp(args.todoMemory.updatedAt)}</p>
-          {args.todoItems.length > 0 ? (
-            <div className="todo-list" role="list" aria-label="todo-list">
-              {args.todoItems.map((item) => (
-                <article key={`${item.id}-${item.title}`} className="todo-item">
-                  <span className="todo-item-id">{item.id}</span>
-                  <p className="todo-item-title">{item.title}</p>
-                </article>
-              ))}
-            </div>
-          ) : (
-            <p className="session-panel-empty">Todo memory exists, but no task rows were parsed.</p>
-          )}
-        </>
-      ) : args.staleTodoMemory ? (
-        <>
-          <p className="workflow-sidebar-copy">
-            No active workflow is running. These tasks come from a historical workflow todo memory and are not currently scheduled.
-          </p>
-          <p className="workflow-sidebar-copy">{args.staleTodoMemory.title}</p>
-          <p className="workflow-sidebar-meta">Updated {formatTimestamp(args.staleTodoMemory.updatedAt)}</p>
-          {args.staleTodoItems.length > 0 ? (
-            <div className="todo-list" role="list" aria-label="stale-todo-list">
-              {args.staleTodoItems.map((item) => (
-                <article key={`${item.id}-${item.title}`} className="todo-item">
-                  <span className="todo-item-id">{item.id}</span>
-                  <p className="todo-item-title">{item.title}</p>
-                </article>
-              ))}
-            </div>
-          ) : null}
-          <div className="todo-sidebar-actions">
-            <button
-              type="button"
-              className="provider-config-primary"
-              onClick={args.onRequeueStaleTodo}
-              disabled={args.isSubmitting}
-            >
-              Re-dispatch Tasks
-            </button>
-            <button
-              type="button"
-              className="provider-config-secondary"
-              onClick={args.onClearStaleTodo}
-              disabled={args.isSubmitting}
-            >
-              Clear Stale Workflow
-            </button>
-          </div>
-        </>
-      ) : (
-        <p className="session-panel-empty">No todo list is available for the current session.</p>
-      )}
-    </section>
-  );
 }
 
 function renderProviderConfigPanel(args: {
@@ -4137,90 +4062,6 @@ function mapSessionMessageToTranscriptEntry(message: SessionMessage): Transcript
     sourceRefs: [],
     createdAt: message.createdAt,
   };
-}
-
-function selectLatestTodoMemory(memories: MemoryRecord[]): MemoryRecord | null {
-  const todoMemories = memories
-    .filter((memory) => memory.tags.includes('todo'))
-    .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt) || right.createdAt.localeCompare(left.createdAt));
-
-  return todoMemories[0] ?? null;
-}
-
-function selectSelectedTodoMemory(memories: MemoryRecord[], selectedMemoryIds: string[], hasActiveWorkflow: boolean): MemoryRecord | null {
-  if (!hasActiveWorkflow) {
-    return null;
-  }
-
-  const todoMemories = memories
-    .filter((memory) => memory.tags.includes('todo'))
-    .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt) || right.createdAt.localeCompare(left.createdAt));
-
-  if (selectedMemoryIds.length === 0) {
-    return todoMemories[0] ?? null;
-  }
-
-  const selectedMemoryIdSet = new Set(selectedMemoryIds);
-
-  return todoMemories.find((memory) => selectedMemoryIdSet.has(memory.id)) ?? todoMemories[0] ?? null;
-}
-
-function extractWorkflowIdFromMemory(memory: MemoryRecord | null): string | null {
-  if (!memory) {
-    return null;
-  }
-
-  const workflowIdLine = memory.content
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .find((line) => line.startsWith('workflowId:'));
-
-  if (!workflowIdLine) {
-    return null;
-  }
-
-  const workflowId = workflowIdLine.slice('workflowId:'.length).trim();
-  return workflowId.length > 0 ? workflowId : null;
-}
-
-function buildWorkflowGoalFromTodo(memory: MemoryRecord, items: WorkflowTodoItem[]): string {
-  const taskSummary = items
-    .slice(0, 5)
-    .map((item) => item.title)
-    .join('; ');
-  const goal = taskSummary.length > 0
-    ? `Resume the pending workflow tasks from \"${memory.title}\": ${taskSummary}`
-    : `Resume the pending workflow tasks from \"${memory.title}\".`;
-
-  return goal.length <= 320 ? goal : `${goal.slice(0, 317)}...`;
-}
-
-function parseTodoMemoryItems(memory: MemoryRecord | null): WorkflowTodoItem[] {
-  if (!memory) {
-    return [];
-  }
-
-  return memory.content
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.startsWith('- '))
-    .map((line) => line.replace(/^-\s*/, ''))
-    .map((line) => {
-      const separatorIndex = line.indexOf(':');
-
-      if (separatorIndex === -1) {
-        return {
-          id: 'todo',
-          title: line,
-        };
-      }
-
-      return {
-        id: line.slice(0, separatorIndex).trim(),
-        title: line.slice(separatorIndex + 1).trim(),
-      };
-    })
-    .filter((item) => item.title.length > 0);
 }
 
 function formatSessionState(status: Session['status']): string {

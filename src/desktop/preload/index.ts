@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron';
+import type { UserTask, UserTaskDraft, UserTaskUpdate } from '../shared/user-tasks';
 import type {
   DesktopAgentTab,
   DesktopCloseTabResult,
@@ -144,6 +145,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   notesSave: (draft: InstantNoteDraft): Promise<InstantNoteRecord> => ipcRenderer.invoke('notes:save', draft),
   notesUpdate: (id: string, draft: InstantNoteDraft): Promise<InstantNoteRecord> => ipcRenderer.invoke('notes:update', { id, ...draft }),
   notesDelete: (noteId: string): Promise<void> => ipcRenderer.invoke('notes:delete', noteId),
+
+  tasksList: (): Promise<UserTask[]> => ipcRenderer.invoke('tasks:list'),
+  tasksCreate: (draft: UserTaskDraft): Promise<UserTask> => ipcRenderer.invoke('tasks:create', draft),
+  tasksUpdate: (update: UserTaskUpdate): Promise<UserTask> => ipcRenderer.invoke('tasks:update', update),
+  tasksDelete: (taskId: string): Promise<UserTask[]> => ipcRenderer.invoke('tasks:delete', taskId),
   notesQueueNextTurn: (note: InstantNoteRecord): Promise<{ queued: boolean; message: string }> => ipcRenderer.invoke('notes:queue-next-turn', note),
   notesQueueSubagent: (note: InstantNoteRecord): Promise<{ queued: boolean; message: string }> => ipcRenderer.invoke('notes:queue-subagent', note),
   notesQueueNewAgent: (note: InstantNoteRecord): Promise<{ queued: boolean; message: string }> => ipcRenderer.invoke('notes:queue-new-agent', note),
