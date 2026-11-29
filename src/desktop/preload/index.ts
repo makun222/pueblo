@@ -4,6 +4,7 @@ import type {
   DesktopCloseTabResult,
   DesktopCreateTabInput,
   DesktopProviderConfigurationList,
+  DesktopFastModeRequest,
   DesktopFileReviewResponse,
   DesktopMenuAction,
   DesktopSaveGenericProviderConfigurationInput,
@@ -24,6 +25,10 @@ import type {
   DesktopToolApprovalResponse,
   DesktopToolApprovalState,
   DesktopUpdateTabInput,
+  DesktopWorkspaceDirectoryListing,
+  DesktopWorkspaceDirectoryRequest,
+  DesktopWorkspaceOpenFileRequest,
+  DesktopWorkspaceOpenFileResult,
 } from '../shared/ipc-contract';
 import type { InstantNoteDraft, InstantNoteRecord } from '../shared/instant-notes';
 import type { AgentProfileTemplate, AgentSessionSummary, InputAttachmentManifest, IpcInputEnvelope, MemoryRecord, Session } from '../../shared/schema';
@@ -79,6 +84,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
   submitInput: (input: IpcInputEnvelope | DesktopTabSubmitRequest): Promise<DesktopSubmitResponse> =>
     ipcRenderer.invoke('submit-input', isTabSubmitRequest(input) ? input : { envelope: input }),
   cancelActiveSubmit: (tabId?: string): Promise<void> => ipcRenderer.invoke('cancel-active-submit', tabId ?? null),
+  selectWorkspaceDirectory: (tabId?: string): Promise<string | null> =>
+    ipcRenderer.invoke('select-workspace-directory', tabId ?? null),
+  listWorkspaceDirectory: (request: DesktopWorkspaceDirectoryRequest): Promise<DesktopWorkspaceDirectoryListing> =>
+    ipcRenderer.invoke('workspace-files:list', request),
+  openWorkspaceFile: (request: DesktopWorkspaceOpenFileRequest): Promise<DesktopWorkspaceOpenFileResult> =>
+    ipcRenderer.invoke('workspace-files:open', request),
   selectInputFiles: (input: string | null | DesktopTabInputFilesRequest): Promise<InputAttachmentManifest[]> =>
     ipcRenderer.invoke('select-input-files', typeof input === 'object' && input !== null ? input : { sessionId: input, tabId: null }),
   getRuntimeStatus: (tabId?: string): Promise<DesktopRuntimeStatus> => ipcRenderer.invoke('get-runtime-status', tabId ?? null),
@@ -86,6 +97,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getTalkState: (): Promise<DesktopTalkState> => ipcRenderer.invoke('get-talk-state'),
   respondToolApproval: (response: DesktopToolApprovalResponse): Promise<DesktopToolApprovalState> => ipcRenderer.invoke('respond-tool-approval', response),
   respondFileReview: (response: DesktopFileReviewResponse): Promise<DesktopToolApprovalState> => ipcRenderer.invoke('respond-file-review', response),
+  setFastMode: (request: DesktopFastModeRequest): Promise<DesktopRuntimeStatus> => ipcRenderer.invoke('set-fast-mode', request),
   respondTalkRequest: (response: DesktopTalkRequestResponse): Promise<DesktopTalkState> => ipcRenderer.invoke('respond-talk-request', response),
   respondTalkContinuation: (response: DesktopTalkContinuationResponse): Promise<DesktopTalkState> => ipcRenderer.invoke('respond-talk-continuation', response),
   listAgentProfiles: (): Promise<AgentProfileTemplate[]> => ipcRenderer.invoke('list-agent-profiles'),

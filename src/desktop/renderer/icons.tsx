@@ -5,11 +5,14 @@ export type AppIconName =
   | 'approvals'
   | 'todo'
   | 'theme'
+  | 'bolt'
   | 'close'
   | 'plus'
   | 'send'
   | 'remove'
-  | 'chevron';
+  | 'chevron'
+  | 'folder'
+  | 'file';
 
 /** Back-compat alias retained so existing consumers keep compiling. */
 export type ToolbarIconName = AppIconName;
@@ -60,6 +63,19 @@ const sendArt = (
 const removeArt = (
   <Line24>
     <path d="M6 6l12 12M18 6 6 18" />
+  </Line24>
+);
+
+const folderArt = (
+  <Line24>
+    <path d="M3.5 7.5A1.5 1.5 0 0 1 5 6h4l1.75 2H19a1.5 1.5 0 0 1 1.5 1.5v7A1.5 1.5 0 0 1 19 18H5a1.5 1.5 0 0 1-1.5-1.5v-9Z" />
+  </Line24>
+);
+
+const fileArt = (
+  <Line24>
+    <path d="M6 3.5h7l5 5v12a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-16a1 1 0 0 1 1-1Z" />
+    <path d="M13 3.5v5h5" />
   </Line24>
 );
 
@@ -120,6 +136,14 @@ const ICONS: Record<AppIconName, IconDef> = {
       </Line24>
     ),
   },
+  bolt: {
+    legacy: <path d="M13 2 4.5 13.5H11l-1 8.5 8.5-11.5H12l1-8.5Z" fill="currentColor" />,
+    pueblo: (
+      <Line24>
+        <path d="M13 2 4.5 13.5H11l-1 8.5 8.5-11.5H12l1-8.5Z" />
+      </Line24>
+    ),
+  },
   close: {
     legacy: closeArt,
     pueblo: closeArt,
@@ -139,6 +163,14 @@ const ICONS: Record<AppIconName, IconDef> = {
   chevron: {
     legacy: chevronArt,
     pueblo: chevronArt,
+  },
+  folder: {
+    legacy: folderArt,
+    pueblo: folderArt,
+  },
+  file: {
+    legacy: fileArt,
+    pueblo: fileArt,
   },
 };
 

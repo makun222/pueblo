@@ -1,4 +1,4 @@
-import { app, dialog, ipcMain, type BrowserWindow } from 'electron';
+import { app, dialog, ipcMain, shell, type BrowserWindow } from 'electron';
 import { createRuntimeCoordinator } from '../../app/runtime';
 import type { McpClientManager } from '../../mcp/mcp-client';
 import { loadAppConfig } from '../../shared/config';
@@ -18,6 +18,7 @@ import { createChannelApprovalBridge } from './channel-approval-bridge';
 import type { AppWindow } from './app-window';
 import type { DesktopLoopJobManager } from './loop-job-manager';
 import type {
+  DesktopFastModeRequest,
   DesktopTalkContinuationResponse,
   DesktopTalkRequestResponse,
   DesktopTalkState,
@@ -29,7 +30,16 @@ import type {
   DesktopToolApprovalResponse,
   DesktopFileReviewResponse,
   DesktopSaveGenericProviderConfigurationInput,
+  DesktopWorkspaceDirectoryRequest,
+  DesktopWorkspaceOpenFileRequest,
+  DesktopWorkspaceOpenFileResult,
+  DesktopWorkspaceDirectoryListing,
 } from '../shared/ipc-contract';
+import {
+  assertWorkspaceFilePath,
+  listWorkspaceDirectory,
+  WorkspacePathError,
+} from './workspace-files';
 import {
   deleteInstantNote,
   readInstantNotes,
@@ -58,6 +68,7 @@ const DESKTOP_IPC_CHANNELS = [
   'provider-config:remove-generic',
   'respond-tool-approval',
   'respond-file-review',
+  'set-fast-mode',
   'respond-talk-request',
   'respond-talk-continuation',
   'list-agent-profiles',
@@ -74,6 +85,9 @@ const DESKTOP_IPC_CHANNELS = [
   'notes:queue-subagent',
   'notes:queue-new-agent',
   'select-input-files',
+  'select-workspace-directory',
+  'workspace-files:list',
+  'workspace-files:open',
   'submit-input',
   'cancel-active-submit',
 ] as const;
@@ -331,6 +345,7 @@ export function setupIpcHandlers(
 
   ipcMain.handle('respond-tool-approval', async (_event, response: DesktopToolApprovalResponse) => manager.respondToolApproval(response));
   ipcMain.handle('respond-file-review', async (_event, response: DesktopFileReviewResponse) => manager.respondFileReview(response));
+  ipcMain.handle('set-fast-mode', async (_event, request: DesktopFastModeRequest) => manager.setFastMode(request));
 
   ipcMain.handle('respond-talk-request', async (_event, response: DesktopTalkRequestResponse) => {
     talkTabId = normalizeOptionalTabId(response.tabId) ?? talkTabId ?? currentDefaultTabId;
@@ -411,6 +426,67 @@ export function setupIpcHandlers(
       workspaceRoot: await manager.selectInputFilesWorkspace(request.tabId),
       sessionId: request.sessionId,
     });
+  });
+
+  ipcMain.handle('select-workspace-directory', async (_event, tabId?: string | null) => {
+    const runtimeStatus = await manager.getRuntimeStatus(tabId ?? currentDefaultTabId);
+    const currentWorkspace = runtimeStatus.workspace?.trim();
+    const selection = await dialog.showOpenDialog(mainWindow, {
+      title: 'Select workspace folder',
+      properties: ['openDirectory', 'createDirectory'],
+      defaultPath: currentWorkspace && currentWorkspace.length > 0 ? currentWorkspace : undefined,
+    });
+
+    if (selection.canceled || selection.filePaths.length === 0) {
+      return null;
+    }
+
+    return selection.filePaths[0];
+  });
+
+  const resolveTabWorkspaceRoot = async (tabId?: string | null): Promise<string> => {
+    const runtimeStatus = await manager.getRuntimeStatus(tabId ?? currentDefaultTabId);
+    const workspace = runtimeStatus.workspace?.trim();
+    if (!workspace) {
+      throw new WorkspacePathError('No workspace folder is configured for this tab.');
+    }
+    return workspace;
+  };
+
+  const normalizeWorkspaceDirectoryRequest = (input: unknown): DesktopWorkspaceDirectoryRequest => {
+    if (typeof input === 'string') {
+      return { tabId: null, path: input };
+    }
+    if (typeof input === 'object' && input !== null) {
+      const candidate = input as { tabId?: unknown; path?: unknown };
+      return {
+        tabId: typeof candidate.tabId === 'string' ? candidate.tabId : null,
+        path: typeof candidate.path === 'string' ? candidate.path : null,
+      };
+    }
+    return { tabId: null, path: null };
+  };
+
+  ipcMain.handle('workspace-files:list', async (_event, input: unknown): Promise<DesktopWorkspaceDirectoryListing> => {
+    const request = normalizeWorkspaceDirectoryRequest(input);
+    const root = await resolveTabWorkspaceRoot(request.tabId);
+    return listWorkspaceDirectory(root, request.path ?? '');
+  });
+
+  ipcMain.handle('workspace-files:open', async (_event, input: unknown): Promise<DesktopWorkspaceOpenFileResult> => {
+    if (typeof input !== 'object' || input === null || typeof (input as { path?: unknown }).path !== 'string') {
+      throw new WorkspacePathError('No file path was provided.');
+    }
+    const request = input as DesktopWorkspaceOpenFileRequest;
+    const root = await resolveTabWorkspaceRoot(request.tabId);
+    const file = await assertWorkspaceFilePath(root, request.path);
+    // Delegate to the OS default handler: Pueblo deliberately has no editor.
+    const launchError = await shell.openPath(file.absolutePath);
+    return {
+      opened: launchError.length === 0,
+      path: file.path,
+      error: launchError.length > 0 ? launchError : null,
+    };
   });
 
   ipcMain.handle('submit-input', async (_event, input: IpcInputEnvelope | DesktopTabSubmitRequest) => {

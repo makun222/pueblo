@@ -202,6 +202,11 @@ export interface CliDependencies {
   readonly dispatcher: CommandDispatcher;
   readonly submitInput: (input: string | IpcInputEnvelope, signal?: AbortSignal) => Promise<import('../shared/result').CommandResult<unknown>>;
   readonly getRuntimeStatus: () => Promise<DesktopRuntimeStatus>;
+  /**
+   * Toggle fast mode (auto-approve ordinary tool calls). Optional so existing
+   * test doubles built before fast mode existed keep compiling.
+   */
+  readonly setFastMode?: (enabled: boolean) => Promise<DesktopRuntimeStatus>;
   readonly listAgentProfiles: () => AgentProfileTemplate[];
   readonly startAgentSession: (profileId: string) => Promise<DesktopRuntimeStatus>;
   readonly setWorkspaceRoot: (workspacePath: string) => Promise<DesktopRuntimeStatus>;
@@ -2094,6 +2099,7 @@ export function createCliDependencies(
         workspace: currentWorkspace,
         providerUsageStats: currentSession?.providerUsageStats,
         providerRequestMetrics: lastProviderRequestMetrics ?? latestTaskPayload?.providerRequestMetrics ?? null,
+        autoApproveTools: taskRunner.getAllowAll(),
         availableProviders: providerRegistry.listProfiles(),
         providerStatuses: buildDesktopProviderStatuses(currentConfig, credentialStore),
         workflow: {
@@ -2124,6 +2130,15 @@ export function createCliDependencies(
     },
     async setWorkspaceRoot(workspacePath: string) {
       setWorkspaceRoot(workspacePath);
+      return this.getRuntimeStatus();
+    },
+    async setFastMode(enabled: boolean) {
+      // Enabling fast mode also turns auto-save on; disabling leaves auto-save
+      // untouched so a user's earlier auto-save choice is not silently reverted.
+      if (enabled) {
+        setAutoSaveEnabled(true);
+      }
+      taskRunner.setAllowAll(enabled);
       return this.getRuntimeStatus();
     },
     async setProviderSelection(providerId: string, modelId?: string | null) {

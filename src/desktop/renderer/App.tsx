@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { FileExplorer } from './FileExplorer';
 import { ToolbarIcon } from './icons';
 import type { AgentProfileTemplate, AgentSessionSummary, InputAttachmentManifest, IpcInputEnvelope, MemoryRecord, ProviderProfile, ProviderUsageStats, RendererAction, RendererExecCommand, RendererFileChange, RendererMessageTraceStep, RendererOutputBlock, Session, SessionMessage } from '../../shared/schema';
 import type {
@@ -21,6 +22,10 @@ import type {
   DesktopTalkState,
   DesktopToolApprovalBatch,
   DesktopToolApprovalState,
+  DesktopWorkspaceDirectoryListing,
+  DesktopWorkspaceDirectoryRequest,
+  DesktopWorkspaceOpenFileRequest,
+  DesktopWorkspaceOpenFileResult,
   McpServerConfig,
   McpConnectionSummary,
   McpCredentialSaveResult,
@@ -192,7 +197,11 @@ declare global {
       submitInput: (input: IpcInputEnvelope | { tabId: string; envelope: IpcInputEnvelope }) => Promise<DesktopSubmitResponse>;
       cancelActiveSubmit: (tabId?: string) => Promise<void>;
       selectInputFiles: (input: string | null | { tabId: string; sessionId: string | null }) => Promise<InputAttachmentManifest[]>;
+      selectWorkspaceDirectory?: (tabId?: string) => Promise<string | null>;
+      listWorkspaceDirectory?: (request: DesktopWorkspaceDirectoryRequest) => Promise<DesktopWorkspaceDirectoryListing>;
+      openWorkspaceFile?: (request: DesktopWorkspaceOpenFileRequest) => Promise<DesktopWorkspaceOpenFileResult>;
       getRuntimeStatus: (tabId?: string) => Promise<DesktopRuntimeStatus>;
+      setFastMode?: (request: { tabId?: string | null; enabled: boolean }) => Promise<DesktopRuntimeStatus>;
       getToolApprovalState: (tabId?: string) => Promise<DesktopToolApprovalState>;
       getTalkState: () => Promise<DesktopTalkState>;
       respondToolApproval: (response: { tabId?: string | null; batchId: string; decision: 'allow' | 'allow-all' | 'deny'; selectedRequestIds: string[] }) => Promise<DesktopToolApprovalState>;
@@ -241,6 +250,7 @@ export function App() {
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
   const [isCreatingTab, setIsCreatingTab] = useState(false);
   const [workspaceDraft, setWorkspaceDraft] = useState('');
+  const [isBrowsingWorkspace, setIsBrowsingWorkspace] = useState(false);
   const [agentProfiles, setAgentProfiles] = useState<AgentProfileTemplate[]>([]);
   const activeAgentProfile = useMemo<AgentProfileTemplate | null>(() => {
     const tabProfileId = desktopTabs.find((tab) => tab.id === activeTabId)?.runtimeStatus.agentProfileId ?? null;
@@ -257,6 +267,7 @@ export function App() {
   const [isAgentPickerOpen, setIsAgentPickerOpen] = useState(false);
   const [isProviderConfigOpen, setIsProviderConfigOpen] = useState(false);
   const [isSessionSidebarOpen, setIsSessionSidebarOpen] = useState(false);
+  const [isFileExplorerOpen, setIsFileExplorerOpen] = useState(true);
   const [isToolApprovalSidebarOpen, setIsToolApprovalSidebarOpen] = useState(true);
   const [isTodoSidebarOpen, setIsTodoSidebarOpen] = useState(true);
   const [isSessionRailCollapsed, setIsSessionRailCollapsed] = useState(false);
@@ -316,6 +327,7 @@ export function App() {
   const [selectedToolApprovalIds, setSelectedToolApprovalIds] = useState<string[]>([]);
   const [hasEditedToolApprovalSelection, setHasEditedToolApprovalSelection] = useState(false);
   const [isResolvingToolApproval, setIsResolvingToolApproval] = useState(false);
+  const [isFastModeUpdating, setIsFastModeUpdating] = useState(false);
   const [isResolvingFileReview, setIsResolvingFileReview] = useState(false);
   const [isRespondingTalkRequest, setIsRespondingTalkRequest] = useState(false);
   const [isRespondingTalkContinuation, setIsRespondingTalkContinuation] = useState(false);
@@ -1194,21 +1206,67 @@ export function App() {
     }
   };
 
-  const handleWorkspaceUpdate = async () => {
-    const workspace = workspaceDraft.trim();
-    if (!activeTabIdRef.current || !workspace || !window.electronAPI.updateDesktopTab) {
+  const persistWorkspace = async (workspace: string) => {
+    const tabId = activeTabIdRef.current;
+    const updateDesktopTab = window.electronAPI.updateDesktopTab;
+    if (!tabId || !workspace || !updateDesktopTab) {
       setWorkspaceDraft(runtimeStatus.workspace ?? '');
       return;
     }
 
     try {
-      const tab = await window.electronAPI.updateDesktopTab({ tabId: activeTabIdRef.current, workspace });
+      const tab = await updateDesktopTab({ tabId, workspace });
       setDesktopTabs((tabs) => tabs.map((current) => current.id === tab.id ? tab : current));
       setRuntimeStatus(tab.runtimeStatus);
       setWorkspaceDraft(tab.runtimeStatus.workspace ?? '');
     } catch (error) {
       setStartupError(error instanceof Error ? error.message : 'Failed to set workspace.');
       setWorkspaceDraft(runtimeStatus.workspace ?? '');
+    }
+  };
+
+  const handleWorkspaceUpdate = async () => {
+    await persistWorkspace(workspaceDraft.trim());
+  };
+
+  const handleBrowseWorkspace = async () => {
+    const tabId = activeTabIdRef.current;
+    const selectWorkspaceDirectory = window.electronAPI.selectWorkspaceDirectory;
+    if (!tabId || !selectWorkspaceDirectory || isBrowsingWorkspace) {
+      return;
+    }
+
+    setIsBrowsingWorkspace(true);
+    try {
+      const selected = await selectWorkspaceDirectory(tabId);
+      if (!selected) {
+        return;
+      }
+      setWorkspaceDraft(selected);
+      await persistWorkspace(selected);
+    } catch (error) {
+      setStartupError(error instanceof Error ? error.message : 'Failed to choose workspace folder.');
+    } finally {
+      setIsBrowsingWorkspace(false);
+    }
+  };
+
+  const fastModeEnabled = Boolean(runtimeStatus.autoApproveTools);
+  const handleToggleFastMode = async () => {
+    const tabId = activeTabIdRef.current;
+    if (!tabId || isFastModeUpdating || !window.electronAPI.setFastMode) {
+      return;
+    }
+
+    setIsFastModeUpdating(true);
+    try {
+      const nextStatus = await window.electronAPI.setFastMode({ tabId, enabled: !fastModeEnabled });
+      setRuntimeStatus(nextStatus);
+      setDesktopTabs((tabs) => tabs.map((tab) => tab.id === tabId ? { ...tab, runtimeStatus: nextStatus } : tab));
+    } catch (error) {
+      setStartupError(error instanceof Error ? error.message : 'Failed to toggle fast mode.');
+    } finally {
+      setIsFastModeUpdating(false);
     }
   };
 
@@ -1553,6 +1611,7 @@ export function App() {
   );
   const contextBreakdownItems = createContextBreakdownItems(runtimeStatus.contextCount);
   const workspaceColumns = [
+    ...(isFileExplorerOpen ? ['minmax(220px, 18vw)'] : []),
     'minmax(0, 1fr)',
     ...(isSessionSidebarOpen ? ['minmax(280px, 24vw)'] : []),
     ...(isToolApprovalSidebarOpen ? [`minmax(${TOOL_APPROVAL_SIDEBAR_MIN_WIDTH}px, ${toolApprovalSidebarWidth}px)`] : []),
@@ -1772,6 +1831,33 @@ export function App() {
           </button>
           <button
             type="button"
+            className={`app-toolbar-icon ${isFileExplorerOpen ? 'app-toolbar-icon-active' : ''}`}
+            aria-label={isFileExplorerOpen ? 'Hide file explorer' : 'Show file explorer'}
+            aria-pressed={isFileExplorerOpen}
+            title={isFileExplorerOpen ? 'Hide file explorer' : 'Show file explorer'}
+            onClick={() => {
+              setIsFileExplorerOpen((current) => !current);
+            }}
+          >
+            <ToolbarIcon name="folder" theme={theme} />
+          </button>
+          <button
+            type="button"
+            className={`app-toolbar-icon ${fastModeEnabled ? 'app-toolbar-icon-active' : ''}`}
+            aria-label={fastModeEnabled ? 'Disable fast mode' : 'Enable fast mode (auto-approve tool calls)'}
+            aria-pressed={fastModeEnabled}
+            title={fastModeEnabled
+              ? 'Fast mode: on. Ordinary tool calls auto-approve; dangerous commands still prompt.'
+              : 'Fast mode: off. Click to auto-approve ordinary tool calls.'}
+            disabled={!activeTabId || isFastModeUpdating}
+            onClick={() => {
+              void handleToggleFastMode();
+            }}
+          >
+            <ToolbarIcon name="bolt" theme={theme} />
+          </button>
+          <button
+            type="button"
             className="app-toolbar-icon"
             aria-label={`Color theme: ${theme}. Activate to switch to the next color theme.`}
             title={`Color theme: ${theme} (click to cycle)`}
@@ -1854,6 +1940,14 @@ export function App() {
           </>
         ) : null}
         <div className="workspace-shell" style={{ ['--workspace-columns' as string]: workspaceColumns }}>
+          {isFileExplorerOpen ? (
+            <FileExplorer
+              tabId={activeTabId}
+              workspace={runtimeStatus.workspace ?? null}
+              theme={theme}
+              refreshToken={0}
+            />
+          ) : null}
           <section ref={outputPaneRef} className="output-pane" aria-label="output-region">
             {activeTalkConversation ? renderTalkBanner({ conversation: activeTalkConversation }) : null}
             {showAgentPicker ? renderAgentPicker(
@@ -2153,7 +2247,7 @@ export function App() {
               ))}
             </select>
           </label>
-          <label className="status-chip status-chip-workspace" title={runtimeStatus.workspace ?? 'No workspace selected'}>
+          <div className="status-chip status-chip-workspace" title={runtimeStatus.workspace ?? 'No workspace selected'}>
             <span className="status-chip-label">Workspace</span>
             <input
               className="status-chip-workspace-input"
@@ -2169,7 +2263,17 @@ export function App() {
                 }
               }}
             />
-          </label>
+            <button
+              type="button"
+              className="status-chip-workspace-browse"
+              aria-label="Choose workspace folder"
+              title="Choose workspace folder"
+              disabled={isBrowsingWorkspace || !activeTabId}
+              onClick={() => { void handleBrowseWorkspace(); }}
+            >
+              <ToolbarIcon name="folder" theme={theme} />
+            </button>
+          </div>
         </div>
         <div className="status-strip-context">
           <div

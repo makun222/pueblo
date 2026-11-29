@@ -79,6 +79,55 @@ export interface DesktopFileReviewResponse {
   readonly decision: 'keep' | 'discard';
 }
 
+export interface DesktopFastModeRequest {
+  readonly tabId?: string | null;
+  readonly enabled: boolean;
+}
+
+export interface DesktopWorkspaceDirectoryRequest {
+  readonly tabId?: string | null;
+  /** Workspace-relative path; omitted or empty means the workspace root. */
+  readonly path?: string | null;
+}
+
+export interface DesktopWorkspaceEntry {
+  readonly name: string;
+  /** Workspace-relative path using forward slashes. */
+  readonly path: string;
+  readonly kind: 'directory' | 'file';
+  readonly size?: number | null;
+  readonly modifiedAtMs?: number | null;
+}
+
+export interface DesktopWorkspaceDirectoryListing {
+  readonly root: string;
+  /** Workspace-relative path of the listed directory ('' for the root). */
+  readonly path: string;
+  readonly entries: DesktopWorkspaceEntry[];
+  /** True when the directory held more entries than the IPC cap. */
+  readonly truncated: boolean;
+}
+
+export interface DesktopWorkspaceOpenFileRequest {
+  readonly tabId?: string | null;
+  /** Workspace-relative file path. */
+  readonly path: string;
+}
+
+export interface DesktopWorkspaceFilePath {
+  readonly absolutePath: string;
+  readonly path: string;
+  readonly size: number;
+  readonly modifiedAtMs: number;
+}
+
+export interface DesktopWorkspaceOpenFileResult {
+  readonly opened: boolean;
+  readonly path: string;
+  /** OS launcher message when `opened` is false. */
+  readonly error?: string | null;
+}
+
 export type DesktopMenuAction =
   // File
   | 'new-conversation'
@@ -204,6 +253,8 @@ export interface DesktopRuntimeStatus {
   readonly modelMessageCharCount: number;
   readonly providerUsageStats?: ProviderUsageStats;
   readonly providerRequestMetrics?: ProviderRequestMetrics | null;
+  /** Fast mode: auto-approve ordinary tool calls; dangerous commands still prompt. */
+  readonly autoApproveTools?: boolean;
   readonly selectedPromptCount: number;
   readonly selectedMemoryCount: number;
   readonly backgroundSummaryStatus: BackgroundSummaryStatus;
@@ -308,6 +359,20 @@ export interface DesktopBridge {
   cancelActiveSubmit(tabId: string): Promise<void>;
   selectInputFiles(sessionId: string | null): Promise<InputAttachmentManifest[]>;
   selectInputFiles(request: DesktopTabInputFilesRequest): Promise<InputAttachmentManifest[]>;
+  /** Open a native folder picker and return the chosen path (null when cancelled). */
+  selectWorkspaceDirectory(tabId?: string | null): Promise<string | null>;
+
+  /**
+   * Lists one directory of the tab's workspace for the file explorer sidebar.
+   * Paths are workspace-relative; traversal outside the root is rejected.
+   */
+  listWorkspaceDirectory(request: DesktopWorkspaceDirectoryRequest): Promise<DesktopWorkspaceDirectoryListing>;
+
+  /**
+   * Opens a workspace file with the OS default application. Pueblo never edits
+   * the file itself; it only delegates to `shell.openPath`.
+   */
+  openWorkspaceFile(request: DesktopWorkspaceOpenFileRequest): Promise<DesktopWorkspaceOpenFileResult>;
   getRuntimeStatus(): Promise<DesktopRuntimeStatus>;
   getRuntimeStatus(tabId: string): Promise<DesktopRuntimeStatus>;
   getToolApprovalState(): Promise<DesktopToolApprovalState>;
@@ -315,6 +380,7 @@ export interface DesktopBridge {
   getTalkState(): Promise<DesktopTalkState>;
   respondToolApproval(response: DesktopToolApprovalResponse): Promise<DesktopToolApprovalState>;
   respondFileReview(response: DesktopFileReviewResponse): Promise<DesktopToolApprovalState>;
+  setFastMode(request: DesktopFastModeRequest): Promise<DesktopRuntimeStatus>;
   respondTalkRequest(response: DesktopTalkRequestResponse): Promise<DesktopTalkState>;
   respondTalkContinuation(response: DesktopTalkContinuationResponse): Promise<DesktopTalkState>;
   listAgentProfiles(): Promise<AgentProfileTemplate[]>;

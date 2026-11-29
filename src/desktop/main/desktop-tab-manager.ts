@@ -21,6 +21,7 @@ import type {
   DesktopAgentTab,
   DesktopCloseTabResult,
   DesktopCreateTabInput,
+  DesktopFastModeRequest,
   DesktopFileReviewRequest,
   DesktopFileReviewResponse,
   DesktopGenericProviderConfiguration,
@@ -354,6 +355,30 @@ class DesktopTabRuntime {
 
     this.activeToolApprovalBatch.resolve(decisions);
     return this.getToolApprovalState();
+  }
+
+  async setFastMode(enabled: boolean): Promise<DesktopRuntimeStatus> {
+    if (!this.cli.setFastMode) {
+      throw new Error('Fast mode is not supported by this runtime.');
+    }
+
+    await this.cli.setFastMode(enabled);
+
+    // Enabling fast mode mid-run should not leave the user staring at an
+    // approval batch that existed before the toggle flipped. Consume pending
+    // (and queued) batches as allow-once; dangerous commands dispatched later
+    // still prompt because the task runner keeps that check independent.
+    if (enabled) {
+      let guard = 0;
+      while (this.activeToolApprovalBatch && guard < 100) {
+        guard += 1;
+        this.activeToolApprovalBatch.resolve(
+          this.activeToolApprovalBatch.batch.requests.map(() => 'allow-once' as const),
+        );
+      }
+    }
+
+    return this.refreshRuntimeStatus();
   }
 
   async respondFileReview(response: DesktopFileReviewResponse): Promise<DesktopToolApprovalState> {
@@ -833,6 +858,13 @@ export class DesktopAgentTabManager {
   async respondFileReview(response: DesktopFileReviewResponse): Promise<DesktopToolApprovalState> {
     await this.ready();
     return this.getRuntime(this.resolveTabId(response.tabId ?? null)).respondFileReview(response);
+  }
+
+  async setFastMode(request: DesktopFastModeRequest): Promise<DesktopRuntimeStatus> {
+    await this.ready();
+    const status = await this.getRuntime(this.resolveTabId(request.tabId ?? null)).setFastMode(request.enabled);
+    this.options.onTabsChanged(await this.listTabsUnsafe());
+    return status;
   }
 
   async callModel(modelId: string, prompt: string, tabId?: string | null): Promise<string> {

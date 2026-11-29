@@ -723,6 +723,19 @@ select {
   cursor: pointer;
 }
 
+/* Toggled state (e.g. fast mode on). */
+.app-toolbar-icon-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  box-shadow: 0 0 0 2px rgba(var(--accent-active-rgb), 0.14), inset 0 1px 0 rgba(var(--glass-rgb), 0.7);
+}
+
+.app-toolbar-icon:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
 /* ---- canonical hover lift ---- */
 /* Single source of truth for the translateY(-1px) hover lift.
    Add selectors here instead of re-declaring transform in component rules. */
@@ -2368,6 +2381,31 @@ select {
   font-size: 12px;
 }
 
+.status-chip-workspace-browse {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ink-soft);
+  cursor: pointer;
+}
+
+.status-chip-workspace-browse:hover:not(:disabled) {
+  background: rgba(var(--glass-rgb), 0.95);
+  color: var(--ink-strong);
+}
+
+.status-chip-workspace-browse:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
 .status-chip-select {
   padding-right: 4px;
 }
@@ -3488,4 +3526,147 @@ select {
 
 .action-button-selected::before {
   content: '\2713';
+}
+
+/* Workspace file explorer sidebar */
+.workspace-explorer {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  border: 1px solid var(--line-base);
+  border-radius: var(--radius-md);
+  background: rgba(var(--glass-rgb), 0.6);
+  overflow: hidden;
+}
+
+.workspace-explorer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 10px 8px 12px;
+  border-bottom: 1px solid var(--line-base);
+}
+
+.workspace-explorer-heading {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.workspace-explorer-title {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--ink-strong);
+}
+
+.workspace-explorer-root {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--ink-soft);
+}
+
+.workspace-explorer-refresh {
+  flex: 0 0 auto;
+  width: 24px;
+  height: 24px;
+  border: 1px solid var(--line-base);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-soft);
+  cursor: pointer;
+  line-height: 1;
+}
+
+.workspace-explorer-refresh:hover:not(:disabled) {
+  color: var(--ink-strong);
+  border-color: var(--accent);
+}
+
+.workspace-explorer-refresh:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.workspace-explorer-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 6px 4px 10px;
+}
+
+.workspace-explorer-tree,
+.workspace-explorer-group {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.workspace-explorer-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  padding: 3px 8px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--ink-base);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.workspace-explorer-row:hover {
+  background: rgba(var(--accent-rgb), 0.12);
+}
+
+.workspace-explorer-row .app-toolbar-icon-svg {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 auto;
+  opacity: 0.8;
+}
+
+.workspace-explorer-chevron {
+  width: 10px;
+  flex: 0 0 auto;
+  font-size: 10px;
+  color: var(--ink-soft);
+  transition: transform var(--transition-fast);
+}
+
+.workspace-explorer-chevron.is-expanded {
+  transform: rotate(90deg);
+}
+
+.workspace-explorer-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workspace-explorer-hint {
+  padding: 4px 8px;
+  font-size: 11px;
+  color: var(--ink-soft);
+}
+
+.workspace-explorer-hint.is-error,
+.workspace-explorer-error {
+  color: var(--danger, #d9534f);
+}
+
+.workspace-explorer-error {
+  margin: 8px;
+  padding: 6px 8px;
+  border: 1px solid currentColor;
+  border-radius: 6px;
+  font-size: 11px;
+  line-height: 1.4;
 }

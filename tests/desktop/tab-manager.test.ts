@@ -18,6 +18,7 @@ const {
     modelName: string | null;
     workspace: string | null;
     activeSessionId: string | null;
+    autoApproveTools: boolean;
     submitCalls: string[];
     createdSessions: Array<{ title: string; agentInstanceId: string | null }>;
   }
@@ -57,6 +58,7 @@ const {
       modelName: 'GPT-5.4',
       workspace: options?.initialWorkspace ?? 'd:\\workspace\\default',
       activeSessionId: null,
+      autoApproveTools: false,
       submitCalls: [],
       createdSessions: [],
     };
@@ -110,6 +112,7 @@ const {
           baseUrl: 'https://api.deepseek.com',
         },
       },
+      autoApproveTools: state.autoApproveTools,
       workflow: {
         hasActiveWorkflow: false,
         workflowId: null,
@@ -131,6 +134,10 @@ const {
         };
       }),
       getRuntimeStatus,
+      setFastMode: vi.fn(async (enabled: boolean) => {
+        state.autoApproveTools = enabled;
+        return getRuntimeStatus();
+      }),
       createSession: vi.fn((title: string, agentInstanceId: string | null) => {
         state.activeSessionId = `${instanceId}-session-${state.createdSessions.length + 1}`;
         state.createdSessions.push({ title, agentInstanceId });
@@ -330,5 +337,89 @@ describe('DesktopAgentTabManager', () => {
       { title: 'from explicit default', agentInstanceId: null },
     ]);
     expect(cliStates[1]?.createdSessions).toEqual([]);
+  });
+
+  it('toggles fast mode for a tab and reflects autoApproveTools in tab status', async () => {
+    const manager = new DesktopAgentTabManager({
+      config: createTestAppConfig(),
+      initialWorkspace: 'd:\\workspace\\alpha',
+      onOutput: vi.fn(),
+      onToolApprovalState: vi.fn(),
+      onTabsChanged: tabsChangedListener,
+    });
+
+    await manager.ready();
+    const tab = (await manager.listTabs())[0]!;
+    expect(tab.runtimeStatus.autoApproveTools).toBe(false);
+
+    const enabled = await manager.setFastMode({ tabId: tab.id, enabled: true });
+    expect(enabled.autoApproveTools).toBe(true);
+
+    const tabAfterEnable = (await manager.listTabs()).find((entry) => entry.id === tab.id)!;
+    expect(tabAfterEnable.runtimeStatus.autoApproveTools).toBe(true);
+
+    const disabled = await manager.setFastMode({ tabId: tab.id, enabled: false });
+    expect(disabled.autoApproveTools).toBe(false);
+  });
+
+  it('enabling fast mode mid-run consumes a pending approval batch as allow-once', async () => {
+    const manager = new DesktopAgentTabManager({
+      config: createTestAppConfig(),
+      initialWorkspace: 'd:\\workspace\\default',
+      onOutput: vi.fn(),
+      onToolApprovalState: vi.fn(),
+      onTabsChanged: vi.fn(),
+    });
+
+    await manager.ready();
+    const tab = (await manager.listTabs())[0]!;
+
+    // Reach into the per-tab runtime: the approval batch is private by design,
+    // and this is exactly the situation the user sees (task blocked on a prompt).
+    const runtime = (manager as unknown as {
+      tabs: Map<string, {
+        activeToolApprovalBatch: unknown;
+        toolApprovalQueue: unknown[];
+      }>;
+    }).tabs.get(tab.id)!;
+
+    const resolve = vi.fn(() => {
+      // Mirror the real closer: resolving clears the active batch.
+      runtime.activeToolApprovalBatch = null;
+    });
+
+    runtime.activeToolApprovalBatch = {
+      batch: {
+        id: 'batch-1',
+        requests: [
+          {
+            taskId: 'task-1',
+            toolCallId: 'call-1',
+            toolName: 'edit',
+            args: { path: 'notes.txt', content: 'x' },
+            title: 'Allow edit?',
+            summary: 'edit notes.txt',
+            detail: '{}',
+          },
+          {
+            taskId: 'task-1',
+            toolCallId: 'call-2',
+            toolName: 'shell_exec',
+            args: { mode: 'powershell', command: 'Get-ChildItem' },
+            title: 'Allow command?',
+            summary: 'list files',
+            detail: '{}',
+          },
+        ],
+      },
+      resolve,
+      reject: vi.fn(),
+    };
+
+    const enabled = await manager.setFastMode({ tabId: tab.id, enabled: true });
+
+    expect(enabled.autoApproveTools).toBe(true);
+    expect(resolve).toHaveBeenCalledTimes(1);
+    expect(resolve).toHaveBeenCalledWith(['allow-once', 'allow-once']);
   });
 });
